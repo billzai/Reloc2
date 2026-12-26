@@ -13,8 +13,11 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -42,7 +45,13 @@ type server struct {
 	chains    *chainCache
 	transport *http.Transport
 	store     *stateStore
+	favs      *favoriteStore
+	search    *searchProxy
+	history   *historyStore
+	peer      string
+	syncHTTP  *http.Client
 	lanIP     string
+	lastRewrite atomic.Int64 // 最近一次成功改写 /clls/wloc 的 UnixNano 时间
 	log       *log.Logger
 }
 
@@ -69,6 +78,25 @@ func newServer(cfg serverConfig, store *stateStore) (*server, error) {
 		store:     store,
 		log:       cfg.logger,
 	}
+	favPath := ""
+	histPath := ""
+	if store != nil && store.path != "" {
+		stateDir := filepath.Dir(store.path)
+		favPath = filepath.Join(stateDir, "reloc-favorites.json")
+		histPath = filepath.Join(stateDir, "reloc-history.json")
+	}
+	s.favs = newFavoriteStore(favPath, func(format string, args ...any) { s.log.Printf(format, args...) })
+	s.search = newSearchProxy()
+	s.history = newHistoryStore(histPath)
+	if store != nil {
+		store.onSave = func(lon, lat float64, acc int, radius float64) {
+			if s.history != nil {
+				s.history.Add(lon, lat, acc, radius)
+			}
+		}
+		store.onChange = s.pushSnapshot
+	}
+	s.favs.onChange = s.pushSnapshot
 	for _, h := range hosts {
 		if n := normalizeHost(h); n != "" {
 			s.intercept[n] = true
@@ -286,20 +314,37 @@ func (s *server) handlePlainHTTP(conn net.Conn, br *bufio.Reader, req *http.Requ
 	host := hostOnly(authority)
 	if s.isPageHost(host) {
 		_ = req.Body.Close()
+		var resp *http.Response
 		switch req.URL.Path {
 		case "/reloc-settings/save":
-			resp := s.settingsResponse(req)
-			resp.Close = true
-			_ = resp.Write(conn)
+			resp = s.settingsResponse(req)
+		case "/reloc-settings/favorites":
+			resp = s.favoritesResponse(req)
+		case "/reloc-settings/status":
+			resp = s.statusResponse(req)
+		case "/reloc-settings/search":
+			resp = s.searchResponse(req)
+		case "/reloc-settings/parse":
+			resp = s.parseResponse(req)
+		case "/reloc-settings/history":
+			resp = s.historyResponse(req)
 		case "/", "/index.html":
-			resp := s.pageResponse(req)
-			resp.Close = true
-			_ = resp.Write(conn)
+			resp = s.pageResponse(req)
+		case "/leaflet.css":
+			resp = assetResponse(req, "text/css; charset=utf-8", leafletCSS)
+		case "/leaflet.js":
+			resp = assetResponse(req, "application/javascript; charset=utf-8", leafletJS)
+		case "/healthz":
+			resp = textResponse(req, "text/plain; charset=utf-8", []byte("ok\n"))
 		case "/favicon.ico":
 			writeHTTPError(conn, http.StatusNoContent, "No Content")
+			return
 		default:
 			writeHTTPError(conn, http.StatusNotFound, "Not Found")
+			return
 		}
+		resp.Close = true
+		_ = resp.Write(conn)
 		return
 	}
 
@@ -368,8 +413,22 @@ func (s *server) serveMITMHTTP(conn net.Conn, host string) {
 		}
 		s.log.Printf("MITM %s %s %s", host, req.Method, req.URL.RequestURI())
 
-		if isSettingsHost(host) && req.URL.Path == "/reloc-settings/save" {
-			resp := s.settingsResponse(req)
+		if isSettingsHost(host) && (req.URL.Path == "/reloc-settings/save" || req.URL.Path == "/reloc-settings/favorites" || req.URL.Path == "/reloc-settings/status" || req.URL.Path == "/reloc-settings/search" || req.URL.Path == "/reloc-settings/parse" || req.URL.Path == "/reloc-settings/history") {
+			var resp *http.Response
+			switch req.URL.Path {
+			case "/reloc-settings/favorites":
+				resp = s.favoritesResponse(req)
+			case "/reloc-settings/status":
+				resp = s.statusResponse(req)
+			case "/reloc-settings/search":
+				resp = s.searchResponse(req)
+			case "/reloc-settings/parse":
+				resp = s.parseResponse(req)
+			case "/reloc-settings/history":
+				resp = s.historyResponse(req)
+			default:
+				resp = s.settingsResponse(req)
+			}
 			resp.Request = req
 			resp.Close = req.Close
 			_ = conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
@@ -402,6 +461,38 @@ func (s *server) serveMITMHTTP(conn net.Conn, host string) {
 }
 
 func (s *server) forwardAndPatch(req *http.Request, host string) (*http.Response, error) {
+	var reqBody []byte
+	if s.isRelocRequest(host, req.URL.Path) && strings.EqualFold(req.Method, http.MethodPost) && req.Body != nil {
+		body, err := io.ReadAll(io.LimitReader(req.Body, 8<<20))
+		_ = req.Body.Close()
+		if err == nil {
+			reqBody = body
+			req.Body = io.NopCloser(bytes.NewReader(reqBody))
+			if t, ok := s.store.Target(); ok {
+				jittered, dist := jitterTarget(t)
+				if synth, synthErr := buildSyntheticWLocResponse(reqBody, jittered); synthErr == nil {
+					s.lastRewrite.Store(time.Now().UnixNano())
+					s.log.Printf("RELOC 合成响应 %s%s: 目标 lon=%.6f lat=%.6f acc=%dm 扰动=%.1fm req=%d resp=%d",
+						host, req.URL.Path, jittered.Longitude, jittered.Latitude, jittered.Accuracy, dist, len(reqBody), len(synth))
+					h := http.Header{}
+					h.Set("Content-Type", "application/x-www-form-urlencoded")
+					h.Set("Content-Length", strconv.Itoa(len(synth)))
+					return &http.Response{
+						Status:        "200 OK",
+						StatusCode:    http.StatusOK,
+						Proto:         "HTTP/1.1",
+						ProtoMajor:    1,
+						ProtoMinor:    1,
+						Header:        h,
+						Body:          io.NopCloser(bytes.NewReader(synth)),
+						ContentLength: int64(len(synth)),
+						Request:       req,
+					}, nil
+				}
+			}
+		}
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	out := cloneRequestForOrigin(req, host, "https").WithContext(ctx)
@@ -423,9 +514,32 @@ func (s *server) forwardAndPatch(req *http.Request, host string) (*http.Response
 		if t, ok := s.store.Target(); ok && resp.StatusCode == http.StatusOK {
 			jittered, dist := jitterTarget(t)
 			patched, stats, wasGzip, patchErr := patchRelocResponse(body, jittered)
+			if patchErr != nil && len(reqBody) > 0 {
+				// Upstream returned an unusable/empty frame (seen with cell-only
+				// requests to gs-loc.apple.com). Fall back to echoing the client's
+				// own cell entries back with the target location attached.
+				if cellSynth, cellErr := buildSyntheticWLocResponseCell(reqBody, jittered); cellErr == nil {
+					s.lastRewrite.Store(time.Now().UnixNano())
+					s.log.Printf("RELOC 合成响应(基站回退) %s%s: 目标 lon=%.6f lat=%.6f acc=%dm 扰动=%.1fm req=%d resp=%d (上游改写失败: %v)",
+						host, req.URL.Path, jittered.Longitude, jittered.Latitude, jittered.Accuracy, dist, len(reqBody), len(cellSynth), patchErr)
+					finalBody = cellSynth
+					resp.StatusCode = http.StatusOK
+					resp.Header.Del("Content-Encoding")
+					resp.Header.Del("content-encoding")
+					return resp, nil
+				}
+			}
 			if patchErr != nil {
-				s.log.Printf("RELOC 改写失败（保持原响应）%s%s: %v", host, req.URL.Path, patchErr)
+				dump := body
+				if len(dump) > 96 {
+					dump = dump[:96]
+				}
+				ct := resp.Header.Get("Content-Encoding")
+				ctype := resp.Header.Get("Content-Type")
+				s.log.Printf("RELOC 改写失败（保持原响应）%s%s: %v [debug status=%d bodyLen=%d enc=%q ctype=%q reqLen=%d ua=%q bodyHex=%x]",
+					host, req.URL.Path, patchErr, resp.StatusCode, len(body), ct, ctype, req.ContentLength, req.Header.Get("User-Agent"), dump)
 			} else {
+				s.lastRewrite.Store(time.Now().UnixNano())
 				finalBody = patched
 				if wasGzip {
 					resp.Header.Del("Content-Encoding")

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -20,6 +21,7 @@ func main() {
 	transparent := flag.Bool("transparent", false, "透明模式：直接接受被重定向的 TLS 连接，按 SNI 选择目标")
 	control := flag.Bool("control", false, "调试：使用可解析的自签名叶证书而不是畸形叶证书")
 	lanIP := flag.String("lan-ip", "", "覆盖自动检测并打印的局域网 IP")
+	peer := flag.String("peer", "", "对端服务器地址（主备同步，例如 http://<对端 Tailscale IP>:8464）")
 	flag.Parse()
 
 	log.SetFlags(log.LstdFlags)
@@ -34,6 +36,11 @@ func main() {
 	}
 	if *lanIP != "" {
 		srv.lanIP = *lanIP
+	}
+	srv.peer = *peer
+	if srv.peer != "" {
+		log.Printf("主备同步已启用，对端: %s", srv.peer)
+		go srv.syncLoop(context.Background())
 	}
 
 	var uiLn net.Listener

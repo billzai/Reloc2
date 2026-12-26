@@ -31,10 +31,12 @@ type targetState struct {
 }
 
 type stateStore struct {
-	mu    sync.RWMutex
-	path  string
-	state targetState
-	logf  func(format string, args ...any)
+	mu     sync.RWMutex
+	path   string
+	state  targetState
+	logf     func(format string, args ...any)
+	onSave   func(lon, lat float64, acc int, radius float64)
+	onChange func()
 }
 
 func newStateStore(path string, logf func(string, ...any)) *stateStore {
@@ -62,8 +64,14 @@ func (s *stateStore) load() {
 		s.logf("[RELOC] 解析状态文件 %s 失败: %v", s.path, err)
 		return
 	}
-	if st.Latitude == nil || st.Longitude == nil ||
-		math.IsNaN(*st.Latitude) || math.IsNaN(*st.Longitude) ||
+	if st.Latitude == nil || st.Longitude == nil {
+		if st.UpdatedAt != "" {
+			s.state = targetState{UpdatedAt: st.UpdatedAt}
+			s.logf("[RELOC] 已加载空坐标状态（透传模式）")
+		}
+		return
+	}
+	if math.IsNaN(*st.Latitude) || math.IsNaN(*st.Longitude) ||
 		*st.Latitude < -90 || *st.Latitude > 90 || *st.Longitude < -180 || *st.Longitude > 180 {
 		return
 	}
@@ -118,7 +126,6 @@ func (s *stateStore) Save(lon, lat float64, acc int, radius *float64) error {
 		acc = 25
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	lonCopy, latCopy := lon, lat
 	s.state.Longitude = &lonCopy
 	s.state.Latitude = &latCopy
@@ -136,13 +143,57 @@ func (s *stateStore) Save(lon, lat float64, acc int, radius *float64) error {
 	// wloc-settings.js writes new Date(Date.now() + 8h).toISOString()
 	// with "Z" replaced by "+08:00"; keep the exact same format.
 	s.state.UpdatedAt = time.Now().In(utcPlus8).Format("2006-01-02T15:04:05.000-07:00")
-	return s.persistLocked()
+	savedRadius := s.state.RandomRadius
+	err := s.persistLocked()
+	cb := s.onSave
+	s.mu.Unlock()
+	if err == nil {
+		if cb != nil {
+			cb(lon, lat, acc, savedRadius)
+		}
+		if s.onChange != nil {
+			go s.onChange()
+		}
+	}
+	return err
 }
 
 func (s *stateStore) Clear() error {
 	s.mu.Lock()
+	// Keep a timestamp on cleared state so peer sync knows this clear is newer
+	// than an older saved target on the other server.
+	s.state = targetState{UpdatedAt: time.Now().In(utcPlus8).Format("2006-01-02T15:04:05.000-07:00")}
+	err := s.persistLocked()
+	s.mu.Unlock()
+	if err == nil && s.onChange != nil {
+		go s.onChange()
+	}
+	return err
+}
+
+// ApplyRemote replaces the local state with data synced from the peer server
+// without changing its timestamp (prevents sync ping-pong).
+func (s *stateStore) ApplyRemote(lon, lat *float64, acc int, radius float64, updatedAt string) error {
+	if updatedAt == "" {
+		return nil
+	}
+	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.state = targetState{}
+	st := targetState{UpdatedAt: updatedAt}
+	if lon != nil && lat != nil && !math.IsNaN(*lat) && !math.IsNaN(*lon) && validLatLon(*lat, *lon) {
+		l, lo := *lat, *lon
+		st.Latitude = &l
+		st.Longitude = &lo
+		if acc <= 0 {
+			acc = 25
+		}
+		st.Accuracy = acc
+		if radius < 0 || math.IsNaN(radius) || math.IsInf(radius, 0) {
+			radius = 0
+		}
+		st.RandomRadius = radius
+	}
+	s.state = st
 	return s.persistLocked()
 }
 
@@ -213,7 +264,11 @@ func (s *stateStore) settingsJSON(r *http.Request) ([]byte, string) {
 	case "query":
 		st := s.Snapshot()
 		if st.Latitude == nil || st.Longitude == nil {
-			return respond(map[string]any{"success": false, "error": "无已保存的坐标"}), ""
+			m := map[string]any{"success": false, "error": "无已保存的坐标"}
+			if st.UpdatedAt != "" {
+				m["updatedAt"] = st.UpdatedAt
+			}
+			return respond(m), ""
 		}
 		m := map[string]any{
 			"success":      true,
