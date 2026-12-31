@@ -262,11 +262,12 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
     </div>
     <div class="lp-title">地图数据源</div>
     <div class="lp-sources" id="lpSourceGroup">
-      <button class="lp-opt span2" type="button" data-source="auto">智能自动<span class="lp-sub">国内高德 · 海外 Esri</span></button>
+      <button class="lp-opt span2" type="button" data-source="auto">智能自动<span class="lp-sub">国内高德 · 海外 Esri 详注</span></button>
       <button class="lp-opt" type="button" data-source="amap">高德地图<span class="lp-sub">国内 · 自动纠偏</span></button>
       <button class="lp-opt" type="button" data-source="esri_street">全球街道<span class="lp-sub">Esri · WGS-84</span></button>
       <button class="lp-opt" type="button" data-source="osm">OSM 地图<span class="lp-sub">开源 · WGS-84</span></button>
-      <button class="lp-opt" type="button" data-source="esri_sat">全球卫星<span class="lp-sub">Esri · WGS-84</span></button>
+      <button class="lp-opt" type="button" data-source="esri_sat">全球卫星<span class="lp-sub">Esri · 道路+地标</span></button>
+      <button class="lp-opt span2" type="button" data-source="google_hybrid">Google 混合（建筑/商家最全）<span class="lp-sub">需小火箭外网 · 中文标注 · WGS-84</span></button>
     </div>
     <div class="lp-foot">切换底图自动纠偏，保存始终为标准 WGS-84</div>
   </div>
@@ -439,14 +440,18 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
   var amapLayer = null;
   var worldLayer = null;
   var osmLayer = null;
-  var satLayerCN = null, satLabelCN = null, satLayerWorld = null, satLabelWorld = null;
+  var googleHybridLayer = null;
+  var googleRoadLayer = null;
+  var googleSatLayer = null;
+  var satLayerCN = null, satLabelCN = null;
+  var satLayerWorld = null, satLabelWorld = null, satTransWorld = null, satPoiWorld = null;
   var centerInChina = true;
   var useGcj = true;
-  var mapSource = 'auto';   // auto | amap | esri_street | osm | esri_sat
+  var mapSource = 'auto';   // auto | amap | esri_street | osm | esri_sat | google_hybrid
   var mapStyle = 'hybrid';  // standard | satellite | hybrid
   try {
     var savedSrc = localStorage.getItem('reloc_map_source');
-    if (savedSrc === 'auto' || savedSrc === 'amap' || savedSrc === 'esri_street' || savedSrc === 'osm' || savedSrc === 'esri_sat') {
+    if (savedSrc === 'auto' || savedSrc === 'amap' || savedSrc === 'esri_street' || savedSrc === 'osm' || savedSrc === 'esri_sat' || savedSrc === 'google_hybrid') {
       mapSource = savedSrc;
     }
     var savedStyle = localStorage.getItem('reloc_map_style');
@@ -478,8 +483,7 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
   }
   function pollLiveStatus() {
     if (!liveBox || document.hidden) return;
-    fetch('/reloc-settings/status?t=' + Date.now(), { cache: 'no-store' })
-      .then(function (r) { return r.json(); })
+    rfFetchStatus()
       .then(function (d) {
         if (!d || !d.success) throw new Error('bad status');
         if (notifyBar && notifyText) {
@@ -617,7 +621,8 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
   }
   function applyLayers() {
     if (!hasMap || !map) return;
-    [amapLayer, worldLayer, osmLayer, satLayerCN, satLabelCN, satLayerWorld, satLabelWorld].forEach(function (l) {
+    [amapLayer, worldLayer, osmLayer, googleHybridLayer, googleRoadLayer, googleSatLayer,
+      satLayerCN, satLabelCN, satLayerWorld, satTransWorld, satPoiWorld, satLabelWorld].forEach(function (l) {
       if (l && map.hasLayer(l)) map.removeLayer(l);
     });
     if (mapSource === 'osm') {
@@ -628,9 +633,19 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
       worldLayer.addTo(map);
       return;
     }
+    if (mapSource === 'google_hybrid') {
+      if (mapStyle === 'standard') googleRoadLayer.addTo(map);
+      else if (mapStyle === 'satellite') googleSatLayer.addTo(map);
+      else googleHybridLayer.addTo(map);
+      return;
+    }
     if (mapSource === 'esri_sat') {
       satLayerWorld.addTo(map);
-      if (mapStyle === 'hybrid') satLabelWorld.addTo(map);
+      if (mapStyle === 'hybrid') {
+        satTransWorld.addTo(map);
+        satPoiWorld.addTo(map);
+        satLabelWorld.addTo(map);
+      }
       return;
     }
     // auto 或 amap
@@ -641,7 +656,12 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
       if (useCN) satLayerCN.addTo(map); else satLayerWorld.addTo(map);
     } else {
       if (useCN) { satLayerCN.addTo(map); satLabelCN.addTo(map); }
-      else { satLayerWorld.addTo(map); satLabelWorld.addTo(map); }
+      else {
+        satLayerWorld.addTo(map);
+        satTransWorld.addTo(map);
+        satPoiWorld.addTo(map);
+        satLabelWorld.addTo(map);
+      }
     }
   }
   function updateLayerUI() {
@@ -650,7 +670,8 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
       amap: '高德',
       esri_street: '全球街道',
       osm: 'OSM',
-      esri_sat: '全球卫星'
+      esri_sat: '全球卫星',
+      google_hybrid: 'Google'
     };
     var styleNames = {
       standard: '标准',
@@ -698,7 +719,7 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
     mapSource = src;
     if (src === 'osm' || src === 'esri_street') {
       mapStyle = 'standard';
-    } else if (src === 'esri_sat' && mapStyle === 'standard') {
+    } else if ((src === 'esri_sat' || src === 'google_hybrid') && mapStyle === 'standard') {
       mapStyle = 'hybrid';
     }
     saveMapPrefs();
@@ -746,19 +767,43 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
       maxZoom: 19,
       attribution: '&copy; OpenStreetMap'
     });
-    // 卫星图：国内用高德影像（GCJ-02），全球用 Esri World Imagery（纯 WGS-84）
+    // Google 混合/街道/纯卫星（建筑、商家、地标中文标注最全，需代理访问）
+    googleHybridLayer = L.tileLayer('https://mt{s}.google.com/vt/lyrs=y&hl=zh-CN&x={x}&y={y}&z={z}', {
+      subdomains: ['0', '1', '2', '3'],
+      maxZoom: 20,
+      attribution: '&copy; Google Maps'
+    });
+    googleRoadLayer = L.tileLayer('https://mt{s}.google.com/vt/lyrs=m&hl=zh-CN&x={x}&y={y}&z={z}', {
+      subdomains: ['0', '1', '2', '3'],
+      maxZoom: 20,
+      attribution: '&copy; Google Maps'
+    });
+    googleSatLayer = L.tileLayer('https://mt{s}.google.com/vt/lyrs=s&hl=zh-CN&x={x}&y={y}&z={z}', {
+      subdomains: ['0', '1', '2', '3'],
+      maxZoom: 20,
+      attribution: '&copy; Google Maps'
+    });
+    // 卫星图：国内用高德影像（GCJ-02），全球用 Esri World Imagery + 道路网 + 地标/行政区多层标注（纯 WGS-84）
     satLayerCN = L.tileLayer('https://webst0{s}.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}', {
       subdomains: ['1', '2', '3', '4'],
       maxZoom: 18,
       attribution: '&copy; 高德地图 卫星影像'
     });
-    satLabelCN = L.tileLayer('https://webst0{s}.is.autonavi.com/appmaptile?style=8&x={x}&y={y}&z={z}', {
+    satLabelCN = L.tileLayer('https://webst0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}', {
       subdomains: ['1', '2', '3', '4'],
       maxZoom: 18
     });
     satLayerWorld = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
       maxZoom: 19,
       attribution: '&copy; Esri World Imagery'
+    });
+    satTransWorld = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}', {
+      maxZoom: 19
+    });
+    satPoiWorld = L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager_only_labels/{z}/{x}/{y}.png', {
+      subdomains: ['a', 'b', 'c', 'd'],
+      maxZoom: 19,
+      attribution: '&copy; CARTO'
     });
     satLabelWorld = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}', {
       maxZoom: 19
@@ -1019,9 +1064,32 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
       for (var i = 0; i < spans.length; i++) spans[i].className = (i === n - 1) ? 'on' : '';
     }
   }
+  var RF_STATE_KEY = 'reloc_rf_state_v1';
+  function rfSaveState(step) {
+    try {
+      sessionStorage.setItem(RF_STATE_KEY, JSON.stringify({
+        step: step,
+        baseline: rfBaseline,
+        ts: Date.now()
+      }));
+    } catch (e) {}
+  }
+  function rfClearState() {
+    try { sessionStorage.removeItem(RF_STATE_KEY); } catch (e) {}
+  }
   function rfFetchStatus() {
-    return fetch('/reloc-settings/status?t=' + Date.now(), { cache: 'no-store', method: 'GET' })
-      .then(function (r) { return r.json(); });
+    var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 3500) : null;
+    var opts = { cache: 'no-store', method: 'GET' };
+    if (ctrl) opts.signal = ctrl.signal;
+    return fetch('/reloc-settings/status?t=' + Date.now(), opts)
+      .then(function (r) {
+        if (timer) clearTimeout(timer);
+        return r.json();
+      }, function (err) {
+        if (timer) clearTimeout(timer);
+        throw err;
+      });
   }
   function openRefreshFlow() {
     if (!refreshModal) return;
@@ -1034,18 +1102,24 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
     if (rfRewriteState) rfRewriteState.style.display = 'none';
     if (rfLocItem) rfLocItem.className = '';
     rfShowStep(1);
+    rfSaveState(1);
     refreshModal.style.display = 'flex';
     // 记下当前改写时间作为基线，用于后面验证定位是否已被改写
     rfFetchStatus().then(function (d) {
-      if (d && d.success && rfBaseline === null) rfBaseline = Number(d.lastRewrite) || 0;
+      if (d && d.success && rfBaseline === null) {
+        rfBaseline = Number(d.lastRewrite) || 0;
+        rfSaveState(1);
+      }
     }).catch(function () {});
   }
   function closeRefreshFlow() {
     rfClearTimers();
+    rfClearState();
     if (refreshModal) refreshModal.style.display = 'none';
   }
   function enterRfStep3() {
     rfShowStep(3);
+    rfSaveState(3);
     rfNetOk = false;
     rfRewriteOk = false;
     if (rfPoll) clearInterval(rfPoll);
@@ -1063,9 +1137,13 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
           if (rfRewriteState) rfRewriteState.style.display = 'block';
         }
         var lr = Number(d.lastRewrite) || 0;
-        if (rfBaseline === null) rfBaseline = lr;
+        if (rfBaseline === null) {
+          rfBaseline = lr;
+          rfSaveState(3);
+        }
         if (lr > rfBaseline) {
           rfRewriteOk = true;
+          rfClearState();
           if (rfRewriteState) {
             rfRewriteState.textContent = '✅ 定位请求已被服务器改写，生效成功';
             rfRewriteState.className = 'rf-net ok';
@@ -1085,6 +1163,27 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
     };
     tick();
     rfPoll = setInterval(tick, 1500);
+  }
+  function rfMaybeRestoreState() {
+    try {
+      var raw = sessionStorage.getItem(RF_STATE_KEY);
+      if (!raw) return;
+      var st = JSON.parse(raw);
+      if (!st || !st.ts || Date.now() - Number(st.ts) > 10 * 60 * 1000) {
+        rfClearState();
+        return;
+      }
+      if (typeof st.baseline === 'number' && isFinite(st.baseline)) rfBaseline = st.baseline;
+      if (!refreshModal) return;
+      refreshModal.style.display = 'flex';
+      if (st.step === 3) {
+        enterRfStep3();
+      } else if (st.step === 2) {
+        rfShowStep(2);
+      } else {
+        rfShowStep(1);
+      }
+    } catch (e) {}
   }
   function startRfCountdown() {
     if (!rfCountdown) return;
@@ -1110,24 +1209,11 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
       secBtns[sbi].addEventListener('click', function () {
         rfSeconds = Number(this.getAttribute('data-sec')) || 7;
         try { localStorage.setItem('reloc_rf_secs', String(rfSeconds)); } catch (e) {}
-        if (notifyTestBtn) {
-    notifyTestBtn.addEventListener('click', function () {
-      notifyTestBtn.disabled = true;
-      fetch('/reloc-monitor/test', { method: 'POST', cache: 'no-store', headers: authHeaders() })
-        .then(function (r) { return r.json(); })
-        .then(function (d) {
-          if (d && d.success) toast('✅ 飞书测试通知已发送', 3000);
-          else toast('发送失败：' + ((d && d.error) || '未知错误'), 3500);
-        })
-        .catch(function () { toast('发送失败：网络错误', 3000); })
-        .then(function () { notifyTestBtn.disabled = false; });
-    });
-  }
-  rfSyncSecButtons();
+        rfSyncSecButtons();
       });
     }
   }
-  if (rfNext1) rfNext1.addEventListener('click', function () { rfShowStep(2); });
+  if (rfNext1) rfNext1.addEventListener('click', function () { rfShowStep(2); rfSaveState(2); });
   if (rfNext2) rfNext2.addEventListener('click', function () {
     if (rfCountdown && rfCountdown.style.display === 'block') return;
     startRfCountdown();
@@ -1423,6 +1509,7 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
   loadFavorites();
   loadHistory();
   startLiveStatus();
+  rfMaybeRestoreState();
 })();
 </script>
 </body>
