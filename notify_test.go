@@ -220,3 +220,16 @@ func TestFeishuSilentTimeoutAndRecovery(t *testing.T) {
 	srv.notifier.onRewriteSuccess("gs-loc-cn.apple.com", target{Latitude: 22.54, Longitude: 113.94, Accuracy: 25})
 	cap.waitFor(t, 2)
 }
+
+func TestFeishuErrorRedactsWebhookURL(t *testing.T) {
+	n := newNotifier(notifyConfig{
+		feishuWebhook: "http://127.0.0.1:1/secret-hook-token-xyz",
+	}, nil)
+	err := n.sendTest(context.Background())
+	if err == nil {
+		t.Fatal("expected error for unreachable webhook")
+	}
+	if strings.Contains(err.Error(), "secret-hook-token-xyz") {
+		t.Fatalf("error message leaked webhook token: %v", err)
+	}
+}

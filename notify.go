@@ -12,6 +12,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -77,7 +78,7 @@ func newNotifier(cfg notifyConfig, logf func(string, ...any)) *notifier {
 		cfg.httpClient = &http.Client{
 			Timeout: 8 * time.Second,
 			Transport: &http.Transport{
-				Proxy:               nil,
+				Proxy:               http.ProxyFromEnvironment,
 				MaxIdleConns:        4,
 				MaxIdleConnsPerHost: 2,
 				IdleConnTimeout:     60 * time.Second,
@@ -463,7 +464,11 @@ func (n *notifier) sendFeishuCard(ctx context.Context, msg feishuCardMsg) error 
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	resp, err := n.cfg.httpClient.Do(req)
 	if err != nil {
-		return err
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			return fmt.Errorf("feishu request failed: %v", ue.Err)
+		}
+		return fmt.Errorf("feishu request failed: %w", err)
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
