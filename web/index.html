@@ -36,7 +36,37 @@ header h1 { font-size: 22px; font-weight: 700; letter-spacing: -.02em; }
 header p { margin-top: 4px; font-size: 12px; color: var(--gray); }
 #map { height: 42vh; min-height: 240px; width: 100%; background: #dfe3ea; }
 .map-wrap { position: relative; }
-#satBtn { position: absolute; top: 10px; right: 10px; z-index: 1000; padding: 7px 12px; font-size: 13px; }
+#layerBtn {
+  position: absolute; top: 10px; right: 10px; z-index: 1001;
+  padding: 7px 11px; font-size: 13px;
+  background: rgba(255, 255, 255, .94); color: var(--text);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, .18);
+  backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+}
+.layer-panel {
+  position: absolute; top: 48px; right: 10px; z-index: 1002;
+  width: 248px; max-width: calc(100vw - 24px);
+  padding: 12px; border-radius: 14px;
+  background: rgba(255, 255, 255, .96); color: var(--text);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .2);
+  backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+  display: none;
+}
+.layer-panel.open { display: block; }
+.lp-title { font-size: 11px; font-weight: 600; color: var(--gray); margin-bottom: 6px; }
+.lp-seg { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; margin-bottom: 10px; }
+.lp-sources { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.lp-opt {
+  border: 1px solid #d1d1d6; border-radius: 9px;
+  background: #fff; color: var(--text);
+  padding: 7px 6px; font-size: 12px; font-weight: 500;
+  text-align: center; cursor: pointer; line-height: 1.25;
+}
+.lp-opt.span2 { grid-column: span 2; }
+.lp-opt .lp-sub { display: block; font-size: 10px; font-weight: 400; color: var(--gray); margin-top: 2px; }
+.lp-opt.on { background: var(--blue); border-color: var(--blue); color: #fff; }
+.lp-opt.on .lp-sub { color: rgba(255, 255, 255, .86); }
+.lp-foot { margin-top: 8px; font-size: 10px; color: var(--gray); line-height: 1.4; text-align: center; }
 .reloc-pin { background: transparent; border: 0; line-height: 0; }
 #mapFallback {
   display: none;
@@ -222,7 +252,24 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
 </header>
 <div class="map-wrap">
   <div id="map"></div>
-  <button id="satBtn" class="btn secondary" type="button">🗺 标准地图</button>
+  <button id="layerBtn" class="btn" type="button" aria-expanded="false" aria-controls="layerPanel">🗺 图层</button>
+  <div id="layerPanel" class="layer-panel" role="dialog" aria-label="地图数据源与样式">
+    <div class="lp-title">显示样式</div>
+    <div class="lp-seg" id="lpStyleGroup">
+      <button class="lp-opt" type="button" data-style="standard">标准地图</button>
+      <button class="lp-opt" type="button" data-style="satellite">纯卫星</button>
+      <button class="lp-opt" type="button" data-style="hybrid">混合</button>
+    </div>
+    <div class="lp-title">地图数据源</div>
+    <div class="lp-sources" id="lpSourceGroup">
+      <button class="lp-opt span2" type="button" data-source="auto">智能自动<span class="lp-sub">国内高德 · 海外 Esri</span></button>
+      <button class="lp-opt" type="button" data-source="amap">高德地图<span class="lp-sub">国内 · 自动纠偏</span></button>
+      <button class="lp-opt" type="button" data-source="esri_street">全球街道<span class="lp-sub">Esri · WGS-84</span></button>
+      <button class="lp-opt" type="button" data-source="osm">OSM 地图<span class="lp-sub">开源 · WGS-84</span></button>
+      <button class="lp-opt" type="button" data-source="esri_sat">全球卫星<span class="lp-sub">Esri · WGS-84</span></button>
+    </div>
+    <div class="lp-foot">切换底图自动纠偏，保存始终为标准 WGS-84</div>
+  </div>
 </div>
 <p id="mapFallback">地图组件加载失败，仍可在下方手动输入经纬度并保存。</p>
 <main>
@@ -350,7 +397,10 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
   var saveBtn = document.getElementById('saveBtn');
   var queryBtn = document.getElementById('queryBtn');
   var clearBtn = document.getElementById('clearBtn');
-  var satBtn = document.getElementById('satBtn');
+  var layerBtn = document.getElementById('layerBtn');
+  var layerPanel = document.getElementById('layerPanel');
+  var lpStyleGroup = document.getElementById('lpStyleGroup');
+  var lpSourceGroup = document.getElementById('lpSourceGroup');
   var favList = document.getElementById('favList');
   var favEmpty = document.getElementById('favEmpty');
   var favAddBtn = document.getElementById('favAddBtn');
@@ -388,14 +438,27 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
   var marker = null;
   var amapLayer = null;
   var worldLayer = null;
-  var useGcj = true;
+  var osmLayer = null;
   var satLayerCN = null, satLabelCN = null, satLayerWorld = null, satLabelWorld = null;
-  var satMode = true;
+  var centerInChina = true;
+  var useGcj = true;
+  var mapSource = 'auto';   // auto | amap | esri_street | osm | esri_sat
+  var mapStyle = 'hybrid';  // standard | satellite | hybrid
   try {
-    var savedSat = localStorage.getItem('reloc_sat');
-    if (savedSat === '0') satMode = false;
-    else if (savedSat === '1') satMode = true;
+    var savedSrc = localStorage.getItem('reloc_map_source');
+    if (savedSrc === 'auto' || savedSrc === 'amap' || savedSrc === 'esri_street' || savedSrc === 'osm' || savedSrc === 'esri_sat') {
+      mapSource = savedSrc;
+    }
+    var savedStyle = localStorage.getItem('reloc_map_style');
+    if (savedStyle === 'standard' || savedStyle === 'satellite' || savedStyle === 'hybrid') {
+      mapStyle = savedStyle;
+    } else {
+      var savedSat = localStorage.getItem('reloc_sat');
+      if (savedSat === '0') mapStyle = 'standard';
+      else if (savedSat === '1') mapStyle = 'hybrid';
+    }
   } catch (e) {}
+  useGcj = (mapSource === 'amap') || (mapSource === 'auto' && centerInChina);
   var DEFAULT_LAT = 22.544577;
   var DEFAULT_LON = 113.94114;
 
@@ -536,52 +599,154 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
     var g = wgs84ToGcj02(lat, lon);
     return { lat: lat - (g.lat - lat), lon: lon - (g.lon - lon) };
   }
-  // 国内用高德瓦片（GCJ-02），国外用 Esri 街道瓦片（WGS-84）。输入与保存一律 WGS-84。
+  // 支持多底图数据源（智能自动 / 高德 / Esri 全球街道 / OSM / Esri 全球卫星）与标准/纯卫星/混合样式。
+  // 高德瓦片使用 GCJ-02，其余海外源为纯 WGS-84；输入与保存一律保持 WGS-84。
   function toMapLatLng(lat, lon) { return useGcj ? wgs84ToGcj02(lat, lon) : { lat: lat, lon: lon }; }
   function fromMapLatLng(lat, lon) { return useGcj ? gcj02ToWgs84(lat, lon) : { lat: lat, lon: lon }; }
+  function computeUseGcj() {
+    if (mapSource === 'amap') return true;
+    if (mapSource === 'auto') return !!centerInChina;
+    return false;
+  }
+  function saveMapPrefs() {
+    try {
+      localStorage.setItem('reloc_map_source', mapSource);
+      localStorage.setItem('reloc_map_style', mapStyle);
+      localStorage.setItem('reloc_sat', mapStyle === 'standard' ? '0' : '1');
+    } catch (e) {}
+  }
   function applyLayers() {
     if (!hasMap || !map) return;
-    [amapLayer, worldLayer, satLayerCN, satLabelCN, satLayerWorld, satLabelWorld].forEach(function (l) {
+    [amapLayer, worldLayer, osmLayer, satLayerCN, satLabelCN, satLayerWorld, satLabelWorld].forEach(function (l) {
       if (l && map.hasLayer(l)) map.removeLayer(l);
     });
-    if (satMode) {
-      if (useGcj) { satLayerCN.addTo(map); satLabelCN.addTo(map); }
-      else { satLayerWorld.addTo(map); satLabelWorld.addTo(map); }
+    if (mapSource === 'osm') {
+      osmLayer.addTo(map);
+      return;
+    }
+    if (mapSource === 'esri_street') {
+      worldLayer.addTo(map);
+      return;
+    }
+    if (mapSource === 'esri_sat') {
+      satLayerWorld.addTo(map);
+      if (mapStyle === 'hybrid') satLabelWorld.addTo(map);
+      return;
+    }
+    // auto 或 amap
+    var useCN = (mapSource === 'amap') || (mapSource === 'auto' && centerInChina);
+    if (mapStyle === 'standard') {
+      if (useCN) amapLayer.addTo(map); else worldLayer.addTo(map);
+    } else if (mapStyle === 'satellite') {
+      if (useCN) satLayerCN.addTo(map); else satLayerWorld.addTo(map);
     } else {
-      if (useGcj) amapLayer.addTo(map); else worldLayer.addTo(map);
+      if (useCN) { satLayerCN.addTo(map); satLabelCN.addTo(map); }
+      else { satLayerWorld.addTo(map); satLabelWorld.addTo(map); }
     }
   }
-  function updateSatBtn() {
-    if (!satBtn) return;
-    satBtn.textContent = satMode ? '🗺 标准地图' : '🛰 卫星图';
+  function updateLayerUI() {
+    var srcNames = {
+      auto: '自动',
+      amap: '高德',
+      esri_street: '全球街道',
+      osm: 'OSM',
+      esri_sat: '全球卫星'
+    };
+    var styleNames = {
+      standard: '标准',
+      satellite: '卫星',
+      hybrid: '混合'
+    };
+    if (layerBtn) {
+      var icon = mapStyle === 'standard' ? '🗺' : '🛰';
+      layerBtn.textContent = icon + ' ' + (styleNames[mapStyle] || '标准') + ' · ' + (srcNames[mapSource] || '自动');
+    }
+    if (lpStyleGroup) {
+      var sbs = lpStyleGroup.querySelectorAll('button');
+      for (var i = 0; i < sbs.length; i++) {
+        var isOn = sbs[i].getAttribute('data-style') === mapStyle;
+        sbs[i].classList.toggle('on', isOn);
+      }
+    }
+    if (lpSourceGroup) {
+      var dbs = lpSourceGroup.querySelectorAll('button');
+      for (var j = 0; j < dbs.length; j++) {
+        var srcOn = dbs[j].getAttribute('data-source') === mapSource;
+        dbs[j].classList.toggle('on', srcOn);
+      }
+    }
   }
-  function switchMapLayer(inChina) {
-    if (!hasMap || !map || !amapLayer || !worldLayer) return;
-    if (inChina === useGcj) return;
-    useGcj = inChina;
-    applyLayers();
-    updateMarker(false);
+  function syncProjectionAndLayers(keepCenter) {
+    var nextUseGcj = computeUseGcj();
+    if (hasMap && map && nextUseGcj !== useGcj) {
+      var ctr = map.getCenter();
+      var wCtr = fromMapLatLng(ctr.lat, ctr.lng);
+      useGcj = nextUseGcj;
+      applyLayers();
+      if (keepCenter) {
+        var mCtr = toMapLatLng(wCtr.lat, wCtr.lng);
+        map.setView([mCtr.lat, mCtr.lng], map.getZoom(), { animate: false });
+      }
+      updateMarker(false);
+    } else {
+      useGcj = nextUseGcj;
+      applyLayers();
+    }
+    updateLayerUI();
+  }
+  function setMapSource(src) {
+    mapSource = src;
+    if (src === 'osm' || src === 'esri_street') {
+      mapStyle = 'standard';
+    } else if (src === 'esri_sat' && mapStyle === 'standard') {
+      mapStyle = 'hybrid';
+    }
+    saveMapPrefs();
+    syncProjectionAndLayers(true);
+  }
+  function setMapStyle(style) {
+    mapStyle = style;
+    if ((mapSource === 'osm' || mapSource === 'esri_street') && style !== 'standard') {
+      mapSource = 'esri_sat';
+    } else if (mapSource === 'esri_sat' && style === 'standard') {
+      mapSource = 'esri_street';
+    }
+    saveMapPrefs();
+    syncProjectionAndLayers(true);
+  }
+  function switchMapLayer(inChinaNow) {
+    centerInChina = !!inChinaNow;
+    if (mapSource !== 'auto') return;
+    syncProjectionAndLayers(true);
   }
 
   function initMap() {
     if (!hasMap) {
       document.getElementById('map').style.display = 'none';
+      if (layerBtn) layerBtn.style.display = 'none';
       document.getElementById('mapFallback').style.display = 'block';
       return;
     }
-    var c = wgs84ToGcj02(DEFAULT_LAT, DEFAULT_LON);
+    centerInChina = !outOfChina(DEFAULT_LAT, DEFAULT_LON);
+    useGcj = computeUseGcj();
+    var c = toMapLatLng(DEFAULT_LAT, DEFAULT_LON);
     map = L.map('map', { zoomControl: true, attributionControl: true }).setView([c.lat, c.lon], 12);
     amapLayer = L.tileLayer('https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}', {
       subdomains: ['1', '2', '3', '4'],
       maxZoom: 18,
       attribution: '&copy; 高德地图'
     });
-    // 国外标准底图：Esri World Street Map（比 OSM France 稳定，国内可直连，菲律宾等东南亚街道细节完整）
+    // 全球街道底图：Esri World Street Map（纯 WGS-84，国内可直连）
     worldLayer = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}', {
       maxZoom: 19,
       attribution: '&copy; Esri World Street Map'
     });
-    // 卫星图：国内用高德影像（GCJ-02，与高德底图同坐标系），国外用 Esri World Imagery（WGS-84）
+    // 开源街道底图：OpenStreetMap（纯 WGS-84）
+    osmLayer = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19,
+      attribution: '&copy; OpenStreetMap'
+    });
+    // 卫星图：国内用高德影像（GCJ-02），全球用 Esri World Imagery（纯 WGS-84）
     satLayerCN = L.tileLayer('https://webst0{s}.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}', {
       subdomains: ['1', '2', '3', '4'],
       maxZoom: 18,
@@ -599,7 +764,7 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
       maxZoom: 19
     });
     applyLayers();
-    updateSatBtn();
+    updateLayerUI();
     var icon = L.divIcon({
       className: 'reloc-pin',
       html: '<svg width="32" height="42" viewBox="0 0 32 42" xmlns="http://www.w3.org/2000/svg" style="display:block;filter:drop-shadow(0 1px 2px rgba(0,0,0,.45))">' +
@@ -609,10 +774,12 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
       iconAnchor: [16, 41]
     });
     map.on('click', function (e) {
+      setLayerPanelOpen(false);
       var w = fromMapLatLng(e.latlng.lat, e.latlng.lng);
       setInputs(w.lat, w.lon, 6);
       updateMarker(false);
     });
+    map.on('movestart', function () { setLayerPanelOpen(false); });
     marker = L.marker([c.lat, c.lon], { draggable: true, icon: icon }).addTo(map);
     marker.on('dragend', function () {
       var p = marker.getLatLng();
@@ -1166,12 +1333,34 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
     if (e.key === 'Enter') { e.preventDefault(); searchPlace(); }
   });
 
-  if (satBtn) {
-    satBtn.addEventListener('click', function () {
-      satMode = !satMode;
-      try { localStorage.setItem('reloc_sat', satMode ? '1' : '0'); } catch (e) {}
-      applyLayers();
-      updateSatBtn();
+  function setLayerPanelOpen(open) {
+    if (!layerPanel || !layerBtn) return;
+    layerPanel.classList.toggle('open', !!open);
+    layerBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+  if (layerBtn && layerPanel) {
+    layerBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      setLayerPanelOpen(!layerPanel.classList.contains('open'));
+    });
+    layerPanel.addEventListener('click', function (e) { e.stopPropagation(); });
+    document.addEventListener('click', function () { setLayerPanelOpen(false); });
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') setLayerPanelOpen(false);
+    });
+  }
+  if (lpStyleGroup) {
+    lpStyleGroup.addEventListener('click', function (e) {
+      var btn = e.target.closest('button[data-style]');
+      if (!btn) return;
+      setMapStyle(btn.getAttribute('data-style'));
+    });
+  }
+  if (lpSourceGroup) {
+    lpSourceGroup.addEventListener('click', function (e) {
+      var btn = e.target.closest('button[data-source]');
+      if (!btn) return;
+      setMapSource(btn.getAttribute('data-source'));
     });
   }
   if (favAddBtn) favAddBtn.addEventListener('click', addFavorite);
