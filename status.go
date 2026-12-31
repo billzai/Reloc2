@@ -18,6 +18,9 @@ func (s *server) statusJSON() []byte {
 		"serverTime":    time.Now().UnixNano(),
 		"notifyEnabled": s.notifier.enabled(),
 	}
+	if ch := s.notifier.channels(); len(ch) > 0 {
+		m["notifyChannels"] = ch
+	}
 	if rep := s.notifier.latestReport(); rep != nil {
 		m["lastReport"] = rep
 	}

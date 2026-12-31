@@ -238,3 +238,77 @@ func TestFeishuErrorRedactsWebhookURL(t *testing.T) {
 		t.Fatalf("error message leaked webhook token: %v", err)
 	}
 }
+
+func TestBarkPushAndOwnTracksTst(t *testing.T) {
+	var mu sync.Mutex
+	var gotPath string
+	var gotPayload map[string]any
+	barkSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var m map[string]any
+		_ = json.Unmarshal(body, &m)
+		mu.Lock()
+		gotPath = r.URL.Path
+		gotPayload = m
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"code":200,"message":"success"}`)
+	}))
+	defer barkSrv.Close()
+
+	st := newStateStore(filepath.Join(t.TempDir(), "state.json"), nil)
+	srv, err := newServer(serverConfig{
+		notify: notifyConfig{
+			barkURL:        barkSrv.URL + "/myBarkKey123",
+			nodeName:       "bark-test",
+			uiURL:          "https://huawei-reloc.example/",
+			cooldown:       time.Hour,
+			driftThreshold: 500,
+		},
+		logger: testLogger(),
+	}, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.geocoder.bdcBaseURL = ""
+	srv.geocoder.photonURL = ""
+	if err := st.Save(-0.1278, 51.5074, 25, nil); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv.notifier.start(ctx, srv)
+
+	// Simulate OwnTracks offline replay from 10 minutes ago.
+	oldTst := time.Now().Add(-10 * time.Minute).Unix()
+	ui := httptest.NewServer(srv.uiHandler())
+	defer ui.Close()
+	body := `{"_type":"location","lat":22.5445,"lon":113.9411,"acc":15,"tst":` + strconvItoa(int(oldTst)) + `}`
+	resp, err := http.Post(ui.URL+"/reloc-monitor/report", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		ok := gotPayload != nil
+		mu.Unlock()
+		if ok {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if gotPath != "/push" || gotPayload == nil {
+		t.Fatalf("expected POST /push, got path=%q payload=%v", gotPath, gotPayload)
+	}
+	if gotPayload["device_key"] != "myBarkKey123" || gotPayload["level"] != "timeSensitive" || gotPayload["sound"] != "alarm" {
+		t.Fatalf("unexpected bark payload: %v", gotPayload)
+	}
+	if !strings.Contains(gotPayload["body"].(string), "离线补传") {
+		t.Fatalf("expected offline replay timestamp label in bark body: %q", gotPayload["body"])
+	}
+}

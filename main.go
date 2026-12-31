@@ -27,6 +27,7 @@ func main() {
 	allowPrivate := flag.Bool("allow-private-upstream", false, "允许代理出站访问回环/链路本地/云元数据地址（默认禁止以防 SSRF）")
 	feishuWebhook := flag.String("feishu-webhook", os.Getenv("RELOC_FEISHU_WEBHOOK"), "飞书自定义机器人 Webhook 地址（也可通过 RELOC_FEISHU_WEBHOOK 环境变量传入）")
 	feishuSecret := flag.String("feishu-secret", os.Getenv("RELOC_FEISHU_SECRET"), "飞书机器人签名密钥（可选，也可通过 RELOC_FEISHU_SECRET 环境变量传入）")
+	barkURL := flag.String("bark-url", os.Getenv("RELOC_BARK_URL"), "Bark 推送 URL（例如 https://api.day.app/<key>，也可通过 RELOC_BARK_URL 环境变量传入）")
 	notifySilent := flag.Duration("notify-silent", defaultNotifySilent, "设置了目标坐标后超过该时长未收到改写请求则发静音告警（0=关闭）")
 	notifyCooldown := flag.Duration("notify-cooldown", defaultNotifyCooldown, "同类告警通知冷却时间")
 	driftThreshold := flag.Float64("drift-threshold", defaultDriftThreshold, "手机上报实际坐标与目标点的回弹告警阈值（米）")
@@ -52,6 +53,7 @@ func main() {
 		notify: notifyConfig{
 			feishuWebhook:  *feishuWebhook,
 			feishuSecret:   *feishuSecret,
+			barkURL:        *barkURL,
 			nodeName:       hostLabel,
 			uiURL:          *uiURL,
 			silentAfter:    *notifySilent,
@@ -70,8 +72,8 @@ func main() {
 	defer stop()
 
 	if srv.notifier.enabled() {
-		log.Printf("飞书告警已启用（节点=%s，静音阈值=%s，回弹阈值=%.0fm，冷却=%s）",
-			srv.notifier.cfg.nodeName, srv.notifier.cfg.silentAfter, srv.notifier.cfg.driftThreshold, srv.notifier.cfg.cooldown)
+		log.Printf("告警通知已启用（通道=%v，节点=%s，静音阈值=%s，回弹阈值=%.0fm，冷却=%s）",
+			srv.notifier.channels(), srv.notifier.cfg.nodeName, srv.notifier.cfg.silentAfter, srv.notifier.cfg.driftThreshold, srv.notifier.cfg.cooldown)
 	}
 	srv.notifier.start(ctx, srv)
 

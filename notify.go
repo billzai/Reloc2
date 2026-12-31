@@ -28,6 +28,7 @@ const (
 type notifyConfig struct {
 	feishuWebhook  string
 	feishuSecret   string
+	barkURL        string
 	nodeName       string
 	uiURL          string
 	silentAfter    time.Duration
@@ -44,7 +45,8 @@ type clientReport struct {
 	Place       string  `json:"place,omitempty"`
 	DriftMeters float64 `json:"driftMeters"`
 	Drifted     bool    `json:"drifted"`
-	ReportedAt  int64   `json:"reportedAt"` // UnixNano
+	ReportedAt  int64   `json:"reportedAt"`        // UnixNano (received time)
+	EventAt     int64   `json:"eventAt,omitempty"` // UnixNano (device tst if provided)
 }
 
 type notifier struct {
@@ -99,8 +101,27 @@ func newNotifier(cfg notifyConfig, logf func(string, ...any)) *notifier {
 	}
 }
 
-func (n *notifier) enabled() bool {
+func (n *notifier) feishuEnabled() bool {
 	return n != nil && strings.TrimSpace(n.cfg.feishuWebhook) != ""
+}
+
+func (n *notifier) barkEnabled() bool {
+	return n != nil && strings.TrimSpace(n.cfg.barkURL) != ""
+}
+
+func (n *notifier) enabled() bool {
+	return n.feishuEnabled() || n.barkEnabled()
+}
+
+func (n *notifier) channels() []string {
+	var out []string
+	if n.feishuEnabled() {
+		out = append(out, "feishu")
+	}
+	if n.barkEnabled() {
+		out = append(out, "bark")
+	}
+	return out
 }
 
 func (n *notifier) formatCoordLine(ctx context.Context, lat, lon float64) string {
@@ -136,8 +157,15 @@ func (n *notifier) start(ctx context.Context, s *server) {
 			case <-ctx.Done():
 				return
 			case msg := <-n.sendCh:
-				if err := n.sendFeishuCard(ctx, msg); err != nil {
-					n.logf("[RELOC] 飞书通知发送失败: %v", err)
+				if n.feishuEnabled() {
+					if err := n.sendFeishuCard(ctx, msg); err != nil {
+						n.logf("[RELOC] 飞书通知发送失败: %v", err)
+					}
+				}
+				if n.barkEnabled() {
+					if err := n.sendBarkPush(ctx, msg); err != nil {
+						n.logf("[RELOC] Bark 通知发送失败: %v", err)
+					}
 				}
 			}
 		}
@@ -332,7 +360,7 @@ func (n *notifier) checkSilentTimeout(s *server) {
 	})
 }
 
-func (n *notifier) recordClientReport(lat, lon, acc float64, source string, s *server) clientReport {
+func (n *notifier) recordClientReport(lat, lon, acc float64, source string, eventAt time.Time, s *server) clientReport {
 	now := time.Now()
 	rep := clientReport{
 		Latitude:   lat,
@@ -340,6 +368,9 @@ func (n *notifier) recordClientReport(lat, lon, acc float64, source string, s *s
 		Accuracy:   acc,
 		Source:     source,
 		ReportedAt: now.UnixNano(),
+	}
+	if !eventAt.IsZero() {
+		rep.EventAt = eventAt.UnixNano()
 	}
 	var tgt target
 	var hasTarget bool
@@ -403,6 +434,17 @@ func (n *notifier) sendDriftCard(s *server, kind string, tgt target, rep clientR
 		return fmt.Sprintf("`%.6f, %.6f`", lat, lon)
 	}
 
+	timeNote := nowISO()
+	if rep.EventAt > 0 {
+		evTime := time.Unix(0, rep.EventAt).In(utcPlus8)
+		recvTime := time.Unix(0, rep.ReportedAt).In(utcPlus8)
+		if recvTime.Sub(evTime) > 60*time.Second {
+			timeNote = fmt.Sprintf("%s（离线补传，实际发生于 %s）", nowISO(), evTime.Format("01-02 15:04:05"))
+		} else {
+			timeNote = evTime.Format("2006-01-02T15:04:05.000-07:00")
+		}
+	}
+
 	if kind == "drift" {
 		title := fmt.Sprintf("[Reloc2 严重告警] 定位已回弹！偏离 %s（%s）", formatMeters(rep.DriftMeters), n.cfg.nodeName)
 		if curGeo != "" && tgtGeo != "" {
@@ -420,7 +462,7 @@ func (n *notifier) sendDriftCard(s *server, kind string, tgt target, rep clientR
 				fmt.Sprintf("**手机当前**：%s（来源：%s）", fmtLine(curGeo, rep.Latitude, rep.Longitude), sourceLabel(rep.Source)),
 				"**建议操作**：检查 Shadowrocket/Tailscale 连接并执行飞行模式刷新定位。",
 				"**快捷操作**：" + n.quickLinksLine(rep.Latitude, rep.Longitude),
-				fmt.Sprintf("**时间**：%s", nowISO()),
+				fmt.Sprintf("**时间**：%s", timeNote),
 			},
 		})
 		return
@@ -438,7 +480,7 @@ func (n *notifier) sendDriftCard(s *server, kind string, tgt target, rep clientR
 			fmt.Sprintf("**当前偏离**：%s", formatMeters(rep.DriftMeters)),
 			fmt.Sprintf("**目标地点**：%s", fmtLine(tgtGeo, tgt.Latitude, tgt.Longitude)),
 			fmt.Sprintf("**手机当前**：%s", fmtLine(curGeo, rep.Latitude, rep.Longitude)),
-			fmt.Sprintf("**时间**：%s", nowISO()),
+			fmt.Sprintf("**时间**：%s", timeNote),
 		},
 	})
 }
@@ -458,18 +500,136 @@ func (n *notifier) latestReport() *clientReport {
 
 func (n *notifier) sendTest(ctx context.Context) error {
 	if !n.enabled() {
-		return errors.New("未配置飞书 Webhook（请通过 -feishu-webhook 或 RELOC_FEISHU_WEBHOOK 设置）")
+		return errors.New("未配置任何告警通道（-feishu-webhook / -bark-url）")
 	}
-	return n.sendFeishuCard(ctx, feishuCardMsg{
-		title:    fmt.Sprintf("[Reloc2 测试] 飞书告警通道正常（%s）", n.cfg.nodeName),
+	msg := feishuCardMsg{
+		title:    fmt.Sprintf("[Reloc2 测试] 告警通道正常（%s）", n.cfg.nodeName),
 		template: "blue",
 		lines: []string{
 			fmt.Sprintf("**节点**：%s", n.cfg.nodeName),
+			fmt.Sprintf("**已启用通道**：%s", strings.Join(n.channels(), ", ")),
 			fmt.Sprintf("**静音告警阈值**：%s", n.cfg.silentAfter),
 			fmt.Sprintf("**回弹偏移阈值**：%s", formatMeters(n.cfg.driftThreshold)),
 			fmt.Sprintf("**发送时间**：%s", nowISO()),
 		},
-	})
+	}
+	var errs []string
+	if n.feishuEnabled() {
+		if err := n.sendFeishuCard(ctx, msg); err != nil {
+			errs = append(errs, "feishu: "+err.Error())
+		}
+	}
+	if n.barkEnabled() {
+		if err := n.sendBarkPush(ctx, msg); err != nil {
+			errs = append(errs, "bark: "+err.Error())
+		}
+	}
+	if len(errs) > 0 {
+		return errors.New(strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+func parseBarkEndpoint(raw string) (endpoint, deviceKey string, err error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", "", errors.New("invalid bark URL")
+	}
+	key := strings.Trim(u.Path, "/")
+	if idx := strings.IndexByte(key, '/'); idx >= 0 {
+		key = key[:idx]
+	}
+	if key == "" {
+		return "", "", errors.New("bark URL missing device key")
+	}
+	endpoint = u.Scheme + "://" + u.Host + "/push"
+	return endpoint, key, nil
+}
+
+func stripMarkdownForBark(lines []string) string {
+	var out []string
+	for _, ln := range lines {
+		ln = strings.ReplaceAll(ln, "**", "")
+		ln = strings.ReplaceAll(ln, "`", "")
+		// Hide raw markdown link URLs from compact iOS push banner.
+		if strings.HasPrefix(ln, "快捷操作：") || strings.HasPrefix(ln, "[打开选点页") {
+			continue
+		}
+		out = append(out, ln)
+	}
+	return strings.Join(out, "\n")
+}
+
+func (n *notifier) sendBarkPush(ctx context.Context, msg feishuCardMsg) error {
+	if !n.barkEnabled() {
+		return nil
+	}
+	endpoint, deviceKey, err := parseBarkEndpoint(n.cfg.barkURL)
+	if err != nil {
+		return err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sendCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	level := "active"
+	sound := "bell"
+	switch msg.template {
+	case "red":
+		level = "timeSensitive"
+		sound = "alarm"
+	case "orange":
+		level = "timeSensitive"
+		sound = "anticipate"
+	case "green":
+		level = "active"
+		sound = "minuet"
+	}
+
+	payload := map[string]any{
+		"device_key": deviceKey,
+		"title":      msg.title,
+		"body":       stripMarkdownForBark(msg.lines),
+		"group":      "Reloc2",
+		"level":      level,
+		"sound":      sound,
+	}
+	if u := strings.TrimSpace(n.cfg.uiURL); u != "" {
+		payload["url"] = u
+	}
+
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(sendCtx, http.MethodPost, endpoint, bytes.NewReader(raw))
+	if err != nil {
+		return fmt.Errorf("bark request build failed")
+	}
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	resp, err := n.cfg.httpClient.Do(req)
+	if err != nil {
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			return fmt.Errorf("bark request failed: %v", ue.Err)
+		}
+		return fmt.Errorf("bark request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("bark HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var res struct {
+		Code int    `json:"code"`
+		Msg  string `json:"message"`
+	}
+	if err := json.Unmarshal(body, &res); err == nil && res.Code != 0 && res.Code != 200 {
+		return fmt.Errorf("bark error code=%d msg=%s", res.Code, res.Msg)
+	}
+	return nil
 }
 
 func feishuSign(secret string, ts int64) (string, error) {
@@ -604,6 +764,7 @@ func (s *server) monitorReportJSON(r *http.Request) ([]byte, int) {
 	var (
 		lat, lon, acc float64
 		hasLat, hasLon bool
+		eventAt       time.Time
 		source        string
 		isOwnTracks   bool
 	)
@@ -637,6 +798,13 @@ func (s *server) monitorReportJSON(r *http.Request) ([]byte, int) {
 				}
 				if v, ok := jsonFloat(obj, "acc", "accuracy"); ok && v >= 0 {
 					acc = v
+				}
+				if ts, ok := jsonFloat(obj, "tst", "timestamp"); ok && ts > 1_000_000_000 {
+					ev := time.Unix(int64(ts), 0)
+					now := time.Now()
+					if ev.After(now.Add(-30*24*time.Hour)) && ev.Before(now.Add(5*time.Minute)) {
+						eventAt = ev
+					}
 				}
 				if src, ok := obj["source"].(string); ok && strings.TrimSpace(src) != "" {
 					source = strings.TrimSpace(src)
@@ -675,7 +843,7 @@ func (s *server) monitorReportJSON(r *http.Request) ([]byte, int) {
 		return respond(http.StatusBadRequest, map[string]any{"success": false, "error": "缺少有效 lat/lon 参数"})
 	}
 
-	rep := s.notifier.recordClientReport(lat, lon, acc, source, s)
+	rep := s.notifier.recordClientReport(lat, lon, acc, source, eventAt, s)
 	if rep.Drifted {
 		s.log.Printf("[RELOC] 监控上报检测到定位回弹: 当前(%.6f, %.6f) 偏离 %s（来源 %s）",
 			lat, lon, formatMeters(rep.DriftMeters), sourceLabel(source))
