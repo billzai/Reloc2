@@ -62,8 +62,8 @@ func buildSyntheticLocation(t target) []byte {
 	b = appendVarintField(b, 2, uint64(lon))
 	b = appendVarintField(b, 3, uint64(acc))
 	b = appendVarintField(b, 4, 3)
-	b = appendVarintField(b, 5, 0)
-	b = appendVarintField(b, 6, 0)
+	b = appendVarintField(b, 5, 480) // altitude (same default as MLoc/wloc)
+	b = appendVarintField(b, 6, 10)  // verticalAccuracy must be > 0
 	b = appendVarintField(b, 11, 63)
 	b = appendVarintField(b, 12, 467)
 	return b
@@ -111,7 +111,7 @@ func patchWLocModelSynthetic(payload []byte, t target) ([]byte, error) {
 		switch {
 		case f.fieldNo == 3 || f.fieldNo == 4 || f.fieldNo == 33:
 			continue
-		case f.fieldNo == 2 && f.wireType == 2:
+		case f.fieldNo == 2 && f.wireType == 2 && isWifiRequestEntry(f.value):
 			device, err := patchWifiDevice(f.value, loc)
 			if err != nil {
 				return nil, err
@@ -126,6 +126,19 @@ func patchWLocModelSynthetic(payload []byte, t target) ([]byte, error) {
 		return nil, errors.New("request payload has no WiFi devices")
 	}
 	return out, nil
+}
+
+func isWifiRequestEntry(raw []byte) bool {
+	fields, err := parseProtobuf(raw)
+	if err != nil {
+		return false
+	}
+	for _, f := range fields {
+		if f.fieldNo == 1 && f.wireType == 2 {
+			return wifiMACPattern.Match(f.value)
+		}
+	}
+	return false
 }
 
 func buildSyntheticWLocResponse(requestBody []byte, t target) ([]byte, error) {

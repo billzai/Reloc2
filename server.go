@@ -575,6 +575,38 @@ func (s *server) serveMITMHTTP(conn net.Conn, host string) {
 	}
 }
 
+func (s *server) syntheticFallback(reqBody []byte, host, path string, t target, dist float64, reason string) (*http.Response, bool) {
+	if len(reqBody) == 0 {
+		return nil, false
+	}
+	var body []byte
+	var label string
+	if synth, err := buildSyntheticWLocResponse(reqBody, t); err == nil {
+		body, label = synth, "合成响应(WiFi回退)"
+	} else if cellSynth, cellErr := buildSyntheticWLocResponseCell(reqBody, t); cellErr == nil {
+		body, label = cellSynth, "合成响应(基站回退)"
+	} else {
+		return nil, false
+	}
+	s.lastRewrite.Store(time.Now().UnixNano())
+	s.notifier.onRewriteSuccess(host, t)
+	s.log.Printf("RELOC %s %s%s: 目标 lon=%.6f lat=%.6f acc=%dm 扰动=%.1fm req=%d resp=%d (%s)",
+		label, host, path, t.Longitude, t.Latitude, t.Accuracy, dist, len(reqBody), len(body), reason)
+	h := http.Header{}
+	h.Set("Content-Type", "application/x-www-form-urlencoded")
+	h.Set("Content-Length", strconv.Itoa(len(body)))
+	return &http.Response{
+		Status:        "200 OK",
+		StatusCode:    http.StatusOK,
+		Proto:         "HTTP/1.1",
+		ProtoMajor:    1,
+		ProtoMinor:    1,
+		Header:        h,
+		Body:          io.NopCloser(bytes.NewReader(body)),
+		ContentLength: int64(len(body)),
+	}, true
+}
+
 func (s *server) forwardAndPatch(req *http.Request, host string) (*http.Response, error) {
 	var reqBody []byte
 	if s.isRelocRequest(host, req.URL.Path) && strings.EqualFold(req.Method, http.MethodPost) && req.Body != nil {
@@ -583,37 +615,24 @@ func (s *server) forwardAndPatch(req *http.Request, host string) (*http.Response
 		if err == nil {
 			reqBody = body
 			req.Body = io.NopCloser(bytes.NewReader(reqBody))
-			if t, ok := s.store.Target(); ok {
-				jittered, dist := jitterTarget(t)
-				if synth, synthErr := buildSyntheticWLocResponse(reqBody, jittered); synthErr == nil {
-					s.lastRewrite.Store(time.Now().UnixNano())
-					s.notifier.onRewriteSuccess(host, jittered)
-					s.log.Printf("RELOC 合成响应 %s%s: 目标 lon=%.6f lat=%.6f acc=%dm 扰动=%.1fm req=%d resp=%d",
-						host, req.URL.Path, jittered.Longitude, jittered.Latitude, jittered.Accuracy, dist, len(reqBody), len(synth))
-					h := http.Header{}
-					h.Set("Content-Type", "application/x-www-form-urlencoded")
-					h.Set("Content-Length", strconv.Itoa(len(synth)))
-					return &http.Response{
-						Status:        "200 OK",
-						StatusCode:    http.StatusOK,
-						Proto:         "HTTP/1.1",
-						ProtoMajor:    1,
-						ProtoMinor:    1,
-						Header:        h,
-						Body:          io.NopCloser(bytes.NewReader(synth)),
-						ContentLength: int64(len(synth)),
-						Request:       req,
-					}, nil
-				}
-			}
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	out := cloneRequestForOrigin(req, host, "https").WithContext(ctx)
 	resp, err := s.transport.RoundTrip(out)
 	if err != nil {
+		if s.isRelocRequest(host, req.URL.Path) {
+			if t, ok := s.store.Target(); ok {
+				jittered, dist := jitterTarget(t)
+				if fallback, fbOK := s.syntheticFallback(reqBody, host, req.URL.Path, jittered, dist, fmt.Sprintf("上游请求失败: %v", err)); fbOK {
+					fallback.Request = req
+					return fallback, nil
+				}
+				s.notifier.notifyPatchFailure(host, err)
+			}
+		}
 		return nil, err
 	}
 	body, err := readBodyLimited(resp.Body, maxUpstreamBodyBytes)
@@ -624,55 +643,42 @@ func (s *server) forwardAndPatch(req *http.Request, host string) (*http.Response
 
 	finalBody := body
 	if s.isRelocRequest(host, req.URL.Path) {
-		// Only HTTP 200 responses carry the location frame; error responses
-		// (e.g. 400 Bad Request for a malformed query) are passed through
-		// untouched.
-		if t, ok := s.store.Target(); ok && resp.StatusCode == http.StatusOK {
+		if t, ok := s.store.Target(); ok {
 			jittered, dist := jitterTarget(t)
-			patched, stats, wasGzip, patchErr := patchRelocResponse(body, jittered)
-			if patchErr != nil && len(reqBody) > 0 {
-				// Upstream returned an unusable/empty frame (seen with cell-only
-				// requests to gs-loc.apple.com). Fall back to echoing the client's
-				// own cell entries back with the target location attached.
-				if cellSynth, cellErr := buildSyntheticWLocResponseCell(reqBody, jittered); cellErr == nil {
+			if resp.StatusCode == http.StatusOK {
+				patched, stats, wasGzip, patchErr := patchRelocResponse(body, jittered)
+				if patchErr == nil {
 					s.lastRewrite.Store(time.Now().UnixNano())
 					s.notifier.onRewriteSuccess(host, jittered)
-					s.log.Printf("RELOC 合成响应(基站回退) %s%s: 目标 lon=%.6f lat=%.6f acc=%dm 扰动=%.1fm req=%d resp=%d (上游改写失败: %v)",
-						host, req.URL.Path, jittered.Longitude, jittered.Latitude, jittered.Accuracy, dist, len(reqBody), len(cellSynth), patchErr)
-					finalBody = cellSynth
-					resp.StatusCode = http.StatusOK
-					resp.Status = "200 OK"
-					resp.Header.Del("Content-Encoding")
-					resp.Header.Del("content-encoding")
-					finalizeResponse(resp, req, finalBody)
-					return resp, nil
+					finalBody = patched
+					if wasGzip {
+						resp.Header.Del("Content-Encoding")
+						resp.Header.Del("content-encoding")
+					}
+					s.log.Printf("RELOC 已改写 %s%s: 目标 lon=%.6f lat=%.6f acc=%dm 扰动=%.1fm %s",
+						host, req.URL.Path, jittered.Longitude, jittered.Latitude, jittered.Accuracy, dist, stats.String())
+				} else if fallback, fbOK := s.syntheticFallback(reqBody, host, req.URL.Path, jittered, dist, fmt.Sprintf("上游改写失败: %v", patchErr)); fbOK {
+					fallback.Request = req
+					return fallback, nil
+				} else {
+					s.notifier.notifyPatchFailure(host, patchErr)
+					dump := body
+					if len(dump) > 96 {
+						dump = dump[:96]
+					}
+					ct := resp.Header.Get("Content-Encoding")
+					ctype := resp.Header.Get("Content-Type")
+					s.log.Printf("RELOC 改写失败（保持原响应）%s%s: %v [debug status=%d bodyLen=%d enc=%q ctype=%q reqLen=%d ua=%q bodyHex=%x]",
+						host, req.URL.Path, patchErr, resp.StatusCode, len(body), ct, ctype, req.ContentLength, req.Header.Get("User-Agent"), dump)
 				}
-			}
-			if patchErr != nil {
-				s.notifier.notifyPatchFailure(host, patchErr)
-				dump := body
-				if len(dump) > 96 {
-					dump = dump[:96]
-				}
-				ct := resp.Header.Get("Content-Encoding")
-				ctype := resp.Header.Get("Content-Type")
-				s.log.Printf("RELOC 改写失败（保持原响应）%s%s: %v [debug status=%d bodyLen=%d enc=%q ctype=%q reqLen=%d ua=%q bodyHex=%x]",
-					host, req.URL.Path, patchErr, resp.StatusCode, len(body), ct, ctype, req.ContentLength, req.Header.Get("User-Agent"), dump)
+			} else if fallback, fbOK := s.syntheticFallback(reqBody, host, req.URL.Path, jittered, dist, fmt.Sprintf("源站状态 %d", resp.StatusCode)); fbOK {
+				fallback.Request = req
+				return fallback, nil
 			} else {
-				s.lastRewrite.Store(time.Now().UnixNano())
-				s.notifier.onRewriteSuccess(host, jittered)
-				finalBody = patched
-				if wasGzip {
-					resp.Header.Del("Content-Encoding")
-					resp.Header.Del("content-encoding")
-				}
-				s.log.Printf("RELOC 已改写 %s%s: 目标 lon=%.6f lat=%.6f acc=%dm 扰动=%.1fm %s",
-					host, req.URL.Path, jittered.Longitude, jittered.Latitude, jittered.Accuracy, dist, stats.String())
+				s.log.Printf("RELOC 透传（源站状态 %d）%s%s", resp.StatusCode, host, req.URL.Path)
 			}
-		} else if !ok {
-			s.log.Printf("RELOC 透传（未设置坐标）%s%s", host, req.URL.Path)
 		} else {
-			s.log.Printf("RELOC 透传（源站状态 %d）%s%s", resp.StatusCode, host, req.URL.Path)
+			s.log.Printf("RELOC 透传（未设置坐标）%s%s", host, req.URL.Path)
 		}
 	}
 
