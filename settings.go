@@ -31,11 +31,12 @@ type targetState struct {
 }
 
 type stateStore struct {
-	mu     sync.RWMutex
-	path   string
-	state  targetState
+	mu       sync.RWMutex
+	path     string
+	state    targetState
 	logf     func(format string, args ...any)
 	onSave   func(lon, lat float64, acc int, radius float64)
+	onClear  func()
 	onChange func()
 }
 
@@ -165,10 +166,16 @@ func (s *stateStore) Clear() error {
 	// than an older saved target on the other server.
 	s.state = targetState{UpdatedAt: time.Now().In(utcPlus8).Format("2006-01-02T15:04:05.000-07:00")}
 	err := s.persistLocked()
+	onClear := s.onClear
 	onChange := s.onChange
 	s.mu.Unlock()
-	if err == nil && onChange != nil {
-		onChange()
+	if err == nil {
+		if onClear != nil {
+			onClear()
+		}
+		if onChange != nil {
+			onChange()
+		}
 	}
 	return err
 }

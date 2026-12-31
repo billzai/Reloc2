@@ -38,6 +38,7 @@ type serverConfig struct {
 	apiToken         string
 	strictHosts      bool
 	blockPrivateDial bool
+	notify           notifyConfig
 	hosts            []string
 	dial             func(ctx context.Context, network, addr string) (net.Conn, error)
 	rootCAs          *x509.CertPool
@@ -54,6 +55,7 @@ type server struct {
 	favs        *favoriteStore
 	search      *searchProxy
 	history     *historyStore
+	notifier    *notifier
 	peerMu      sync.RWMutex
 	peer        string
 	pushCh      chan struct{}
@@ -166,11 +168,16 @@ func newServer(cfg serverConfig, store *stateStore) (*server, error) {
 	s.favs = newFavoriteStore(favPath, func(format string, args ...any) { s.log.Printf(format, args...) })
 	s.search = newSearchProxy()
 	s.history = newHistoryStore(histPath)
+	s.notifier = newNotifier(cfg.notify, func(format string, args ...any) { s.log.Printf(format, args...) })
 	if store != nil {
 		store.onSave = func(lon, lat float64, acc int, radius float64) {
 			if s.history != nil {
 				s.history.Add(lon, lat, acc, radius)
 			}
+			s.notifier.onTargetSaved()
+		}
+		store.onClear = func() {
+			s.notifier.onTargetCleared()
 		}
 		store.onChange = s.triggerPush
 	}
@@ -416,6 +423,8 @@ func (s *server) handlePlainHTTP(conn net.Conn, br *bufio.Reader, req *http.Requ
 			resp = s.parseResponse(req)
 		case "/reloc-settings/history":
 			resp = s.historyResponse(req)
+		case "/reloc-monitor/report":
+			resp = s.monitorReportResponse(req)
 		case "/", "/index.html":
 			resp = s.pageResponse(req)
 		case "/leaflet.css":
@@ -493,6 +502,7 @@ func (s *server) serveMITM(raw net.Conn, host string, chain [][]byte) {
 	_ = tlsConn.SetDeadline(time.Now().Add(20 * time.Second))
 	if err := tlsConn.Handshake(); err != nil {
 		s.log.Printf("MITM %s: TLS 握手失败: %v", host, err)
+		s.notifier.notifyTLSFailure(host, err)
 		return
 	}
 	st := tlsConn.ConnectionState()
@@ -577,6 +587,7 @@ func (s *server) forwardAndPatch(req *http.Request, host string) (*http.Response
 				jittered, dist := jitterTarget(t)
 				if synth, synthErr := buildSyntheticWLocResponse(reqBody, jittered); synthErr == nil {
 					s.lastRewrite.Store(time.Now().UnixNano())
+					s.notifier.onRewriteSuccess(host, jittered)
 					s.log.Printf("RELOC 合成响应 %s%s: 目标 lon=%.6f lat=%.6f acc=%dm 扰动=%.1fm req=%d resp=%d",
 						host, req.URL.Path, jittered.Longitude, jittered.Latitude, jittered.Accuracy, dist, len(reqBody), len(synth))
 					h := http.Header{}
@@ -625,6 +636,7 @@ func (s *server) forwardAndPatch(req *http.Request, host string) (*http.Response
 				// own cell entries back with the target location attached.
 				if cellSynth, cellErr := buildSyntheticWLocResponseCell(reqBody, jittered); cellErr == nil {
 					s.lastRewrite.Store(time.Now().UnixNano())
+					s.notifier.onRewriteSuccess(host, jittered)
 					s.log.Printf("RELOC 合成响应(基站回退) %s%s: 目标 lon=%.6f lat=%.6f acc=%dm 扰动=%.1fm req=%d resp=%d (上游改写失败: %v)",
 						host, req.URL.Path, jittered.Longitude, jittered.Latitude, jittered.Accuracy, dist, len(reqBody), len(cellSynth), patchErr)
 					finalBody = cellSynth
@@ -637,6 +649,7 @@ func (s *server) forwardAndPatch(req *http.Request, host string) (*http.Response
 				}
 			}
 			if patchErr != nil {
+				s.notifier.notifyPatchFailure(host, patchErr)
 				dump := body
 				if len(dump) > 96 {
 					dump = dump[:96]
@@ -647,6 +660,7 @@ func (s *server) forwardAndPatch(req *http.Request, host string) (*http.Response
 					host, req.URL.Path, patchErr, resp.StatusCode, len(body), ct, ctype, req.ContentLength, req.Header.Get("User-Agent"), dump)
 			} else {
 				s.lastRewrite.Store(time.Now().UnixNano())
+				s.notifier.onRewriteSuccess(host, jittered)
 				finalBody = patched
 				if wasGzip {
 					resp.Header.Del("Content-Encoding")

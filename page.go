@@ -105,6 +105,8 @@ func (s *server) uiHandler() http.Handler {
 	mux.HandleFunc("/reloc-settings/search", s.handleSearchHTTP)
 	mux.HandleFunc("/reloc-settings/parse", s.handleParseHTTP)
 	mux.HandleFunc("/reloc-settings/history", s.handleHistoryHTTP)
+	mux.HandleFunc("/reloc-monitor/report", s.handleMonitorReportHTTP)
+	mux.HandleFunc("/reloc-monitor/test", s.handleMonitorTestHTTP)
 	serveAsset := func(contentType string, data []byte) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodGet && r.Method != http.MethodHead {

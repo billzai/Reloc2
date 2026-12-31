@@ -12,11 +12,16 @@ import (
 // statusJSON reports server-side activity used by the selection page's
 // refresh wizard to verify that location rewrite actually happened.
 func (s *server) statusJSON() []byte {
-	b, _ := json.Marshal(map[string]any{
-		"success":     true,
-		"lastRewrite": s.lastRewrite.Load(),
-		"serverTime":  time.Now().UnixNano(),
-	})
+	m := map[string]any{
+		"success":       true,
+		"lastRewrite":   s.lastRewrite.Load(),
+		"serverTime":    time.Now().UnixNano(),
+		"notifyEnabled": s.notifier.enabled(),
+	}
+	if rep := s.notifier.latestReport(); rep != nil {
+		m["lastReport"] = rep
+	}
+	b, _ := json.Marshal(m)
 	return b
 }
 

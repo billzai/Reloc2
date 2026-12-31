@@ -25,17 +25,38 @@ func main() {
 	apiToken := flag.String("api-token", "", "可选 API 访问令牌（保护写接口及主备同步；空表示不校验）")
 	strictHosts := flag.Bool("strict-hosts", false, "严格模式：代理端口仅允许转发拦截白名单域名")
 	allowPrivate := flag.Bool("allow-private-upstream", false, "允许代理出站访问回环/链路本地/云元数据地址（默认禁止以防 SSRF）")
+	feishuWebhook := flag.String("feishu-webhook", os.Getenv("RELOC_FEISHU_WEBHOOK"), "飞书自定义机器人 Webhook 地址（也可通过 RELOC_FEISHU_WEBHOOK 环境变量传入）")
+	feishuSecret := flag.String("feishu-secret", os.Getenv("RELOC_FEISHU_SECRET"), "飞书机器人签名密钥（可选，也可通过 RELOC_FEISHU_SECRET 环境变量传入）")
+	notifySilent := flag.Duration("notify-silent", defaultNotifySilent, "设置了目标坐标后超过该时长未收到改写请求则发静音告警（0=关闭）")
+	notifyCooldown := flag.Duration("notify-cooldown", defaultNotifyCooldown, "同类告警通知冷却时间")
+	driftThreshold := flag.Float64("drift-threshold", defaultDriftThreshold, "手机上报实际坐标与目标点的回弹告警阈值（米）")
+	nodeName := flag.String("node-name", "", "本节点标识（用于告警卡片区分主备，默认取主机名）")
 	flag.Parse()
+
+	hostLabel := *nodeName
+	if hostLabel == "" {
+		if hn, err := os.Hostname(); err == nil && hn != "" {
+			hostLabel = hn
+		}
+	}
 
 	log.SetFlags(log.LstdFlags)
 	store := newStateStore(*statePath, log.Printf)
 	srv, err := newServer(serverConfig{
-		transparent:       *transparent,
-		control:           *control,
-		apiToken:          *apiToken,
-		strictHosts:       *strictHosts,
-		blockPrivateDial:  !*allowPrivate,
-		logger:            log.Default(),
+		transparent:      *transparent,
+		control:          *control,
+		apiToken:         *apiToken,
+		strictHosts:      *strictHosts,
+		blockPrivateDial: !*allowPrivate,
+		notify: notifyConfig{
+			feishuWebhook:  *feishuWebhook,
+			feishuSecret:   *feishuSecret,
+			nodeName:       hostLabel,
+			silentAfter:    *notifySilent,
+			cooldown:       *notifyCooldown,
+			driftThreshold: *driftThreshold,
+		},
+		logger: log.Default(),
 	}, store)
 	if err != nil {
 		log.Fatalf("初始化失败: %v", err)
@@ -45,6 +66,12 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if srv.notifier.enabled() {
+		log.Printf("飞书告警已启用（节点=%s，静音阈值=%s，回弹阈值=%.0fm，冷却=%s）",
+			srv.notifier.cfg.nodeName, srv.notifier.cfg.silentAfter, srv.notifier.cfg.driftThreshold, srv.notifier.cfg.cooldown)
+	}
+	srv.notifier.start(ctx, srv)
 
 	srv.setPeer(*peer)
 	if srv.getPeer() != "" {

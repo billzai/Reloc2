@@ -228,6 +228,10 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
 <main>
   <section class="card">
     <div id="liveBox" class="live-box">定位状态检测中…</div>
+    <div id="notifyBar" class="live-box" style="display:none;justify-content:space-between;align-items:center;gap:8px;">
+      <span id="notifyText">🔔 飞书告警已启用</span>
+      <button id="notifyTestBtn" class="btn secondary" type="button" style="padding:4px 10px;font-size:12px;min-height:auto;flex:0 0 auto;">测试推送</button>
+    </div>
     <div class="search-row">
       <input id="searchInput" type="search" placeholder="搜索地点（中文/英文均可，如 南安普顿）" autocomplete="off" enterkeyhint="search">
       <button id="searchBtn" class="btn secondary" type="button">搜索</button>
@@ -373,6 +377,9 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
   var histEmpty = document.getElementById('histEmpty');
   var statusBox = document.getElementById('status');
   var liveBox = document.getElementById('liveBox');
+  var notifyBar = document.getElementById('notifyBar');
+  var notifyText = document.getElementById('notifyText');
+  var notifyTestBtn = document.getElementById('notifyTestBtn');
   var toastEl = document.getElementById('toast');
   var toastTimer = null;
 
@@ -412,6 +419,26 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
       .then(function (r) { return r.json(); })
       .then(function (d) {
         if (!d || !d.success) throw new Error('bad status');
+        if (notifyBar && notifyText) {
+          var showNotify = !!d.notifyEnabled || !!d.lastReport;
+          notifyBar.style.display = showNotify ? 'flex' : 'none';
+          if (notifyTestBtn) notifyTestBtn.style.display = d.notifyEnabled ? 'inline-block' : 'none';
+          if (d.lastReport) {
+            var repAge = Math.max(0, Math.round(((Number(d.serverTime) || (Date.now() * 1e6)) - Number(d.lastReport.reportedAt || 0)) / 1e9));
+            var dm = Number(d.lastReport.driftMeters || 0);
+            var dmTxt = dm >= 1000 ? (dm / 1000).toFixed(2) + ' km' : Math.round(dm) + ' m';
+            if (d.lastReport.drifted) {
+              notifyBar.className = 'live-box err';
+              notifyText.textContent = '🚨 手机上报已回弹（偏离 ' + dmTxt + ' · ' + fmtAge(repAge) + '前）';
+            } else {
+              notifyBar.className = 'live-box ok';
+              notifyText.textContent = '🔔 手机上报正常（偏离 ' + dmTxt + ' · ' + fmtAge(repAge) + '前）';
+            }
+          } else if (d.notifyEnabled) {
+            notifyBar.className = 'live-box';
+            notifyText.textContent = '🔔 飞书告警已启用（等待手机上报或静音监控）';
+          }
+        }
         var lr = Number(d.lastRewrite) || 0;
         var st = Number(d.serverTime) || (Date.now() * 1e6);
         if (!lr) {
@@ -915,7 +942,20 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
       secBtns[sbi].addEventListener('click', function () {
         rfSeconds = Number(this.getAttribute('data-sec')) || 7;
         try { localStorage.setItem('reloc_rf_secs', String(rfSeconds)); } catch (e) {}
-        rfSyncSecButtons();
+        if (notifyTestBtn) {
+    notifyTestBtn.addEventListener('click', function () {
+      notifyTestBtn.disabled = true;
+      fetch('/reloc-monitor/test', { method: 'POST', cache: 'no-store', headers: authHeaders() })
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+          if (d && d.success) toast('✅ 飞书测试通知已发送', 3000);
+          else toast('发送失败：' + ((d && d.error) || '未知错误'), 3500);
+        })
+        .catch(function () { toast('发送失败：网络错误', 3000); })
+        .then(function () { notifyTestBtn.disabled = false; });
+    });
+  }
+  rfSyncSecButtons();
       });
     }
   }
@@ -1172,6 +1212,19 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
       };
       reader.onerror = function () { toast('读取文件失败'); };
       reader.readAsText(f);
+    });
+  }
+  if (notifyTestBtn) {
+    notifyTestBtn.addEventListener('click', function () {
+      notifyTestBtn.disabled = true;
+      fetch('/reloc-monitor/test', { method: 'POST', cache: 'no-store', headers: authHeaders() })
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+          if (d && d.success) toast('✅ 飞书测试通知已发送', 3000);
+          else toast('发送失败：' + ((d && d.error) || '未知错误'), 3500);
+        })
+        .catch(function () { toast('发送失败：网络错误', 3000); })
+        .then(function () { notifyTestBtn.disabled = false; });
     });
   }
   rfSyncSecButtons();

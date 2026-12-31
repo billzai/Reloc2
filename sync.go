@@ -110,8 +110,10 @@ func (s *server) applySnapshot(snap syncSnapshot, fromPush bool) {
 			if err := s.store.ApplyRemote(lon, lat, snap.State.Accuracy, snap.State.RandomRadius, snap.State.UpdatedAt); err != nil {
 				s.log.Printf("[RELOC] 从%s同步坐标写入失败: %v", src, err)
 			} else if lon != nil && lat != nil {
+				s.notifier.onTargetSaved()
 				s.log.Printf("[RELOC] 已从%s同步坐标: lon=%.6f lat=%.6f (%s)", src, *lon, *lat, snap.State.UpdatedAt)
 			} else {
+				s.notifier.onTargetCleared()
 				s.log.Printf("[RELOC] 已从%s同步为空坐标（透传） (%s)", src, snap.State.UpdatedAt)
 			}
 		}
