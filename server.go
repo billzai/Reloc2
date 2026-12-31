@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -29,36 +30,111 @@ var defaultInterceptHosts = []string{
 	"bluedot.is.autonavi.com.gds.alibabadns.com",
 }
 
+const maxUpstreamBodyBytes = 16 << 20 // 16 MiB
+
 type serverConfig struct {
-	transparent bool
-	control     bool
-	hosts       []string
-	dial        func(ctx context.Context, network, addr string) (net.Conn, error)
-	rootCAs     *x509.CertPool
-	logger      *log.Logger
+	transparent      bool
+	control          bool
+	apiToken         string
+	strictHosts      bool
+	blockPrivateDial bool
+	hosts            []string
+	dial             func(ctx context.Context, network, addr string) (net.Conn, error)
+	rootCAs          *x509.CertPool
+	logger           *log.Logger
 }
 
 type server struct {
-	cfg       serverConfig
-	attacker  tls.Certificate
-	intercept map[string]bool
-	chains    *chainCache
-	transport *http.Transport
-	store     *stateStore
-	favs      *favoriteStore
-	search    *searchProxy
-	history   *historyStore
-	peer      string
-	syncHTTP  *http.Client
-	lanIP     string
+	cfg         serverConfig
+	attacker    tls.Certificate
+	intercept   map[string]bool
+	chains      *chainCache
+	transport   *http.Transport
+	store       *stateStore
+	favs        *favoriteStore
+	search      *searchProxy
+	history     *historyStore
+	peerMu      sync.RWMutex
+	peer        string
+	pushCh      chan struct{}
+	syncHTTP    *http.Client
+	lanIP       string
 	lastRewrite atomic.Int64 // 最近一次成功改写 /clls/wloc 的 UnixNano 时间
-	log       *log.Logger
+	log         *log.Logger
+}
+
+func isBlockedUpstreamIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		ip = ip4
+	}
+	return ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast()
+}
+
+func wrapSafeDialer(base func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("blocked invalid address %q: %w", addr, err)
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if isBlockedUpstreamIP(ip) {
+				return nil, fmt.Errorf("blocked upstream address: %s", ip)
+			}
+			return base(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
+		addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		if len(addrs) == 0 {
+			return nil, fmt.Errorf("no IP addresses for host %q", host)
+		}
+		for _, a := range addrs {
+			if isBlockedUpstreamIP(a.IP) {
+				return nil, fmt.Errorf("blocked upstream address %s for host %s", a.IP, host)
+			}
+		}
+		return base(ctx, network, net.JoinHostPort(addrs[0].IP.String(), port))
+	}
+}
+
+func (s *server) checkAPIToken(r *http.Request) bool {
+	want := s.cfg.apiToken
+	if want == "" {
+		return true
+	}
+	got := strings.TrimSpace(r.Header.Get("X-Reloc-Token"))
+	if got == "" {
+		if auth := r.Header.Get("Authorization"); strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+			got = strings.TrimSpace(auth[7:])
+		}
+	}
+	if got == "" {
+		got = strings.TrimSpace(r.URL.Query().Get("token"))
+	}
+	if len(got) != len(want) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
+}
+
+func writeUnauthorizedJSON(w http.ResponseWriter) {
+	body := []byte(`{"success":false,"error":"unauthorized"}`)
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(http.StatusUnauthorized)
+	_, _ = w.Write(body)
 }
 
 func newServer(cfg serverConfig, store *stateStore) (*server, error) {
 	if cfg.dial == nil {
 		d := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 		cfg.dial = d.DialContext
+	}
+	if cfg.blockPrivateDial {
+		cfg.dial = wrapSafeDialer(cfg.dial)
 	}
 	if cfg.logger == nil {
 		cfg.logger = log.Default()
@@ -76,6 +152,8 @@ func newServer(cfg serverConfig, store *stateStore) (*server, error) {
 		attacker:  attacker,
 		intercept: make(map[string]bool, len(hosts)),
 		store:     store,
+		pushCh:    make(chan struct{}, 1),
+		syncHTTP:  newSyncHTTPClient(),
 		log:       cfg.logger,
 	}
 	favPath := ""
@@ -94,9 +172,9 @@ func newServer(cfg serverConfig, store *stateStore) (*server, error) {
 				s.history.Add(lon, lat, acc, radius)
 			}
 		}
-		store.onChange = s.pushSnapshot
+		store.onChange = s.triggerPush
 	}
-	s.favs.onChange = s.pushSnapshot
+	s.favs.onChange = s.triggerPush
 	for _, h := range hosts {
 		if n := normalizeHost(h); n != "" {
 			s.intercept[n] = true
@@ -262,7 +340,12 @@ func (s *server) handleProxyConn(conn net.Conn) {
 				writeHTTPError(conn, http.StatusBadGateway, "Bad Gateway")
 				return
 			}
-			if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			if s.cfg.strictHosts {
+			s.log.Printf("CONNECT %s: strict-hosts 拦截非白名单域名", req.RequestURI)
+			writeHTTPError(conn, http.StatusForbidden, "Forbidden")
+			return
+		}
+		if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 				return
 			}
 			raw := net.Conn(conn)
@@ -280,6 +363,11 @@ func (s *server) handleProxyConn(conn net.Conn) {
 			}
 			s.log.Printf("CONNECT %s: 使用%s MITM（真实证书链 %d 张）", req.RequestURI, mode, len(chain))
 			s.serveMITM(raw, normHost, chain)
+			return
+		}
+		if s.cfg.strictHosts {
+			s.log.Printf("CONNECT %s: strict-hosts 拦截非白名单域名", req.RequestURI)
+			writeHTTPError(conn, http.StatusForbidden, "Forbidden")
 			return
 		}
 		if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
@@ -313,7 +401,7 @@ func (s *server) handlePlainHTTP(conn net.Conn, br *bufio.Reader, req *http.Requ
 	}
 	host := hostOnly(authority)
 	if s.isPageHost(host) {
-		_ = req.Body.Close()
+		defer req.Body.Close()
 		var resp *http.Response
 		switch req.URL.Path {
 		case "/reloc-settings/save":
@@ -348,6 +436,12 @@ func (s *server) handlePlainHTTP(conn net.Conn, br *bufio.Reader, req *http.Requ
 		return
 	}
 
+	if s.cfg.strictHosts && !s.isInterceptHost(host) {
+		s.log.Printf("HTTP %s %s: strict-hosts 拦截非白名单域名", req.Method, req.URL.String())
+		writeHTTPError(conn, http.StatusForbidden, "Forbidden")
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	if strings.EqualFold(strings.TrimSpace(req.Header.Get("Expect")), "100-continue") {
@@ -360,7 +454,7 @@ func (s *server) handlePlainHTTP(conn net.Conn, br *bufio.Reader, req *http.Requ
 		writeHTTPError(conn, http.StatusBadGateway, "Bad Gateway")
 		return
 	}
-	body, err := io.ReadAll(resp.Body)
+	body, err := readBodyLimited(resp.Body, maxUpstreamBodyBytes)
 	resp.Body.Close()
 	if err != nil {
 		writeHTTPError(conn, http.StatusBadGateway, "Bad Gateway")
@@ -370,6 +464,17 @@ func (s *server) handlePlainHTTP(conn net.Conn, br *bufio.Reader, req *http.Requ
 	resp.Request = req
 	resp.Close = true
 	_ = resp.Write(conn)
+}
+
+func readBodyLimited(r io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("response body exceeds %d bytes", limit)
+	}
+	return data, nil
 }
 
 func (s *server) serveMITM(raw net.Conn, host string, chain [][]byte) {
@@ -500,7 +605,7 @@ func (s *server) forwardAndPatch(req *http.Request, host string) (*http.Response
 	if err != nil {
 		return nil, err
 	}
-	body, err := io.ReadAll(resp.Body)
+	body, err := readBodyLimited(resp.Body, maxUpstreamBodyBytes)
 	resp.Body.Close()
 	if err != nil {
 		return nil, err
@@ -524,8 +629,10 @@ func (s *server) forwardAndPatch(req *http.Request, host string) (*http.Response
 						host, req.URL.Path, jittered.Longitude, jittered.Latitude, jittered.Accuracy, dist, len(reqBody), len(cellSynth), patchErr)
 					finalBody = cellSynth
 					resp.StatusCode = http.StatusOK
+					resp.Status = "200 OK"
 					resp.Header.Del("Content-Encoding")
 					resp.Header.Del("content-encoding")
+					finalizeResponse(resp, req, finalBody)
 					return resp, nil
 				}
 			}
@@ -661,6 +768,10 @@ func (s *server) handleTransparentConn(conn net.Conn) {
 		return
 	}
 
+	if s.cfg.strictHosts {
+		s.log.Printf("透明模式 %s: strict-hosts 拦截非白名单域名", host)
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	dst, err := s.cfg.dial(ctx, "tcp", net.JoinHostPort(host, "443"))
 	cancel()
@@ -680,6 +791,10 @@ func (s *server) handleTransparentConn(conn net.Conn) {
 // ---------------------------------------------------------------------------
 
 func (s *server) tunnel(client net.Conn, host, port string) {
+	if s.cfg.strictHosts {
+		s.log.Printf("透明模式 %s: strict-hosts 拦截非白名单域名", host)
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	dst, err := s.cfg.dial(ctx, "tcp", net.JoinHostPort(host, port))
 	cancel()

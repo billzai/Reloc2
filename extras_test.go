@@ -162,7 +162,7 @@ func TestPeerSyncStateAndFavorites(t *testing.T) {
 	}
 	ts2 := httptest.NewServer(s2.uiHandler())
 	defer ts2.Close()
-	s1.peer = ts2.URL
+	s1.setPeer(ts2.URL)
 	s1.syncOnce()
 	tgt, ok := st1.Target()
 	if !ok || tgt.Latitude != 25.059 || tgt.Longitude != 121.538 {
@@ -188,7 +188,7 @@ func TestPeerSyncStateAndFavorites(t *testing.T) {
 	}
 	ts1 := httptest.NewServer(s1.uiHandler())
 	defer ts1.Close()
-	s2.peer = ts1.URL
+	s2.setPeer(ts1.URL)
 	s2.syncOnce()
 	if _, ok := st2.Target(); ok {
 		t.Fatal("clear did not propagate to peer")

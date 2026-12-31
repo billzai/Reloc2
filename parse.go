@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -23,14 +24,28 @@ type parsedLocation struct {
 
 var (
 	coordTextRe = regexp.MustCompile(`^\s*(-?\d{1,3}(?:\.\d+)?)\s*[,，\s]\s*(-?\d{1,3}(?:\.\d+)?)\s*$`)
-	urlInTextRe = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	urlInTextRe = regexp.MustCompile(`https?://[^\s"'<>，。！？；：、（）【】《》「」『』“”’]+`)
 
-	appleCoordRe = regexp.MustCompile(`(?i)(?:coordinate|ll|sll)=(-?\d{1,3}(?:\.\d+)?),(-?\d{1,3}(?:\.\d+)?)`)
-	amapPosRe    = regexp.MustCompile(`(?i)[?&](?:position|center|location)=(-?\d{1,3}(?:\.\d+)?),(-?\d{1,3}(?:\.\d+)?)`)
-	bodyLonLatRe = regexp.MustCompile(`"lon"\s*:\s*"?(-?\d{1,3}(?:\.\d+)?)"?[^{}]{0,120}?"lat"\s*:\s*"?(-?\d{1,3}(?:\.\d+)?)"?`)
-	bodyLatLonRe = regexp.MustCompile(`"lat"\s*:\s*"?(-?\d{1,3}(?:\.\d+)?)"?[^{}]{0,120}?"lon"\s*:\s*"?(-?\d{1,3}(?:\.\d+)?)"?`)
-	parseNameRe  = regexp.MustCompile(`(?i)[?&](?:name|title|q)=([^&#]+)`)
+	appleCoordRe  = regexp.MustCompile(`(?i)(?:coordinate|ll|sll)=(-?\d{1,3}(?:\.\d+)?),(-?\d{1,3}(?:\.\d+)?)`)
+	amapPosRe     = regexp.MustCompile(`(?i)[?&](?:position|center|location)=(-?\d{1,3}(?:\.\d+)?),(-?\d{1,3}(?:\.\d+)?)`)
+	amapQTextRe   = regexp.MustCompile(`[?&]q=(-?\d{1,3}(?:\.\d+)?),(-?\d{1,3}(?:\.\d+)?)(?:,([^&#\s"'<>]+))?`)
+	bodyLonLatRe  = regexp.MustCompile(`"lon"\s*:\s*"?(-?\d{1,3}(?:\.\d+)?)"?[^{}]{0,120}?"lat"\s*:\s*"?(-?\d{1,3}(?:\.\d+)?)"?`)
+	bodyLatLonRe  = regexp.MustCompile(`"lat"\s*:\s*"?(-?\d{1,3}(?:\.\d+)?)"?[^{}]{0,120}?"lon"\s*:\s*"?(-?\d{1,3}(?:\.\d+)?)"?`)
+	parseNameRe   = regexp.MustCompile(`(?i)[?&](?:name|title|q)=([^&#]+)`)
 	parseHTMLName = regexp.MustCompile(`<title>([^<]+)</title>`)
+
+	parseHTTPClient = &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			Proxy:               nil,
+			MaxIdleConns:        8,
+			MaxIdleConnsPerHost: 4,
+			IdleConnTimeout:     60 * time.Second,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 )
 
 func allowedParseHost(h string) bool {
@@ -71,7 +86,7 @@ func extractName(u *url.URL) string {
 			return v
 		}
 	}
-	if m := parseNameRe.FindStringSubmatch("?" + u.RawQuery); len(m) == 3 {
+	if m := parseNameRe.FindStringSubmatch("?" + u.RawQuery); len(m) == 2 {
 		if v, err := url.QueryUnescape(m[1]); err == nil && v != "" {
 			return v
 		}
@@ -82,12 +97,17 @@ func extractName(u *url.URL) string {
 // parseLocationText accepts a map share URL (Apple Maps / Amap, including
 // short links), raw "lat,lon" text, or text containing such a URL.
 func parseLocationText(raw string) (parsedLocation, error) {
+	return parseLocationTextCtx(context.Background(), raw)
+}
+
+func parseLocationTextCtx(ctx context.Context, raw string) (parsedLocation, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return parsedLocation{}, fmt.Errorf("缺少要解析的内容")
 	}
 	if m := urlInTextRe.FindString(raw); m != "" {
-		return parseLocationURL(m)
+		m = strings.TrimRight(m, ",.;:!?)")
+		return parseLocationURLCtx(ctx, m)
 	}
 	if m := coordTextRe.FindStringSubmatch(raw); m != nil {
 		lat, ok1 := parseNum(m[1])
@@ -215,7 +235,7 @@ func extractFromText(text, name string) (parsedLocation, bool) {
 			return withGCJConversion(lat, lon, name, "amap"), true
 		}
 	}
-	if m := regexp.MustCompile(`[?&]q=(-?\d{1,3}(?:\.\d+)?),(-?\d{1,3}(?:\.\d+)?)(?:,([^&#\s"'<>]+))?`).FindStringSubmatch(norm); len(m) >= 3 {
+	if m := amapQTextRe.FindStringSubmatch(norm); len(m) >= 3 {
 		lat, ok1 := parseNum(m[1])
 		lon, ok2 := parseNum(m[2])
 		if ok1 && ok2 && validLatLon(lat, lon) {
@@ -242,18 +262,18 @@ func extractFromText(text, name string) (parsedLocation, bool) {
 	return parsedLocation{}, false
 }
 
-func parseLocationURL(raw string) (parsedLocation, error) {
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+func parseLocationURLCtx(ctx context.Context, raw string) (parsedLocation, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	cur := raw
 	for depth := 0; depth < 6; depth++ {
 		u, err := url.Parse(cur)
 		if err != nil {
 			return parsedLocation{}, fmt.Errorf("链接格式不对")
+		}
+		if u.Scheme != "http" && u.Scheme != "https" {
+			return parsedLocation{}, fmt.Errorf("不支持的链接协议: %s", u.Scheme)
 		}
 		host := strings.ToLower(u.Hostname())
 		if !allowedParseHost(host) {
@@ -266,13 +286,13 @@ func parseLocationURL(raw string) (parsedLocation, error) {
 		if loc, ok := extractFromText(cur, extractName(u)); ok {
 			return loc, nil
 		}
-		req, err := http.NewRequest(http.MethodGet, cur, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, cur, nil)
 		if err != nil {
 			return parsedLocation{}, err
 		}
 		req.Header.Set("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 27_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Mobile/15E148 Safari/604.1")
 		req.Header.Set("Accept-Language", "zh-CN,zh-Hans;q=0.9")
-		resp, err := client.Do(req)
+		resp, err := parseHTTPClient.Do(req)
 		if err != nil {
 			return parsedLocation{}, fmt.Errorf("请求链接失败: %v", err)
 		}
@@ -282,6 +302,12 @@ func parseLocationURL(raw string) (parsedLocation, error) {
 			next, err := u.Parse(loc)
 			if err != nil {
 				return parsedLocation{}, fmt.Errorf("跳转地址非法")
+			}
+			if next.Scheme != "http" && next.Scheme != "https" {
+				return parsedLocation{}, fmt.Errorf("不支持的跳转协议: %s", next.Scheme)
+			}
+			if !allowedParseHost(next.Hostname()) {
+				return parsedLocation{}, fmt.Errorf("不支持的跳转域名: %s（只支持苹果地图 / 高德地图链接）", next.Hostname())
 			}
 			if l, ok := locFromURLQuery(next); ok {
 				return l, nil
@@ -358,7 +384,12 @@ func (s *server) parseJSON(r *http.Request) []byte {
 	if input == "" {
 		return respond(map[string]any{"success": false, "error": "缺少 url 或 text 参数"})
 	}
-	loc, err := parseLocationText(input)
+	save := param("save")
+	wantSave := save == "1" || strings.EqualFold(save, "true")
+	if wantSave && !s.checkAPIToken(r) {
+		return respond(map[string]any{"success": false, "error": "unauthorized"})
+	}
+	loc, err := parseLocationTextCtx(r.Context(), input)
 	if err != nil {
 		return respond(map[string]any{"success": false, "error": err.Error()})
 	}
@@ -370,7 +401,7 @@ func (s *server) parseJSON(r *http.Request) []byte {
 		"source":       loc.Source,
 		"gcjConverted": loc.GCJConverted,
 	}
-	if save := param("save"); save == "1" || strings.EqualFold(save, "true") {
+	if wantSave {
 		acc := 25
 		if v, ok := parseQueryFloat(param("acc")); ok && v > 0 {
 			acc = int(v)

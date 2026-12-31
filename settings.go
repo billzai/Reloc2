@@ -145,14 +145,15 @@ func (s *stateStore) Save(lon, lat float64, acc int, radius *float64) error {
 	s.state.UpdatedAt = time.Now().In(utcPlus8).Format("2006-01-02T15:04:05.000-07:00")
 	savedRadius := s.state.RandomRadius
 	err := s.persistLocked()
-	cb := s.onSave
+	onSave := s.onSave
+	onChange := s.onChange
 	s.mu.Unlock()
 	if err == nil {
-		if cb != nil {
-			cb(lon, lat, acc, savedRadius)
+		if onSave != nil {
+			onSave(lon, lat, acc, savedRadius)
 		}
-		if s.onChange != nil {
-			go s.onChange()
+		if onChange != nil {
+			onChange()
 		}
 	}
 	return err
@@ -164,9 +165,10 @@ func (s *stateStore) Clear() error {
 	// than an older saved target on the other server.
 	s.state = targetState{UpdatedAt: time.Now().In(utcPlus8).Format("2006-01-02T15:04:05.000-07:00")}
 	err := s.persistLocked()
+	onChange := s.onChange
 	s.mu.Unlock()
-	if err == nil && s.onChange != nil {
-		go s.onChange()
+	if err == nil && onChange != nil {
+		onChange()
 	}
 	return err
 }
@@ -338,10 +340,8 @@ func (s *stateStore) settingsJSON(r *http.Request) ([]byte, string) {
 
 func addSettingsHeaders(h http.Header) {
 	h.Set("Content-Type", "application/json; charset=utf-8")
-	h.Set("Access-Control-Allow-Origin", "*")
-	h.Set("Access-Control-Allow-Methods", "GET, OPTIONS")
-	h.Set("Access-Control-Allow-Headers", "*")
 	h.Set("Cache-Control", "no-store")
+	h.Set("X-Content-Type-Options", "nosniff")
 }
 
 func (s *server) settingsResponse(req *http.Request) *http.Response {
@@ -360,6 +360,15 @@ func (s *server) settingsResponse(req *http.Request) *http.Response {
 		resp.Body = http.NoBody
 		return resp
 	}
+	action := req.URL.Query().Get("action")
+	if action != "query" && !s.checkAPIToken(req) {
+		body := []byte(`{"success":false,"error":"unauthorized"}`)
+		resp.Status = "401 Unauthorized"
+		resp.StatusCode = http.StatusUnauthorized
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+		resp.ContentLength = int64(len(body))
+		return resp
+	}
 	body, _ := s.store.settingsJSON(req)
 	resp.Status = "200 OK"
 	resp.StatusCode = http.StatusOK
@@ -374,9 +383,14 @@ func (s *server) handleSettingsHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD, OPTIONS")
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodPost {
+		w.Header().Set("Allow", "GET, HEAD, POST, OPTIONS")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	action := r.URL.Query().Get("action")
+	if action != "query" && !s.checkAPIToken(r) {
+		writeUnauthorizedJSON(w)
 		return
 	}
 	body, _ := s.store.settingsJSON(r)

@@ -193,8 +193,8 @@ func (s *favoriteStore) Add(name string, lat, lon float64, acc int, radius float
 		CreatedAt:    time.Now().In(utcPlus8).Format("2006-01-02T15:04:05.000-07:00"),
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if len(s.items) >= 200 {
+		s.mu.Unlock()
 		return favorite{}, fmt.Errorf("收藏已满（最多 200 个）")
 	}
 	oldTime := s.updatedAt
@@ -203,18 +203,19 @@ func (s *favoriteStore) Add(name string, lat, lon float64, acc int, radius float
 	if err := s.persistLocked(); err != nil {
 		s.items = s.items[:len(s.items)-1]
 		s.updatedAt = oldTime
+		s.mu.Unlock()
 		return favorite{}, err
 	}
 	cb := s.onChange
+	s.mu.Unlock()
 	if cb != nil {
-		go cb()
+		cb()
 	}
 	return it, nil
 }
 
 func (s *favoriteStore) Delete(id string) (bool, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for i, it := range s.items {
 		if it.ID != id {
 			continue
@@ -226,14 +227,17 @@ func (s *favoriteStore) Delete(id string) (bool, error) {
 		if err := s.persistLocked(); err != nil {
 			s.items = old
 			s.updatedAt = oldTime
+			s.mu.Unlock()
 			return false, err
 		}
 		cb := s.onChange
+		s.mu.Unlock()
 		if cb != nil {
-			go cb()
+			cb()
 		}
 		return true, nil
 	}
+	s.mu.Unlock()
 	return false, nil
 }
 
@@ -309,7 +313,32 @@ func (s *favoriteStore) favoritesJSON(r *http.Request) []byte {
 			"items":      items,
 		})
 	case "import":
-		return respond(s.importFavorites(q.Get("data")))
+		data := q.Get("data")
+		if data == "" && r.Body != nil && (r.Method == http.MethodPost || r.Method == http.MethodPut) {
+			raw, err := io.ReadAll(io.LimitReader(r.Body, (512<<10)+1))
+			_ = r.Body.Close()
+			if err != nil {
+				return respond(map[string]any{"success": false, "error": "读取导入内容失败"})
+			}
+			if len(raw) > 512<<10 {
+				return respond(map[string]any{"success": false, "error": "导入文件过大（上限 512 KiB）"})
+			}
+			trimmed := bytes.TrimSpace(raw)
+			var wrap struct {
+				Data json.RawMessage `json:"data"`
+			}
+			if len(trimmed) > 0 && trimmed[0] == '{' && json.Unmarshal(trimmed, &wrap) == nil && len(wrap.Data) > 0 {
+				var innerStr string
+				if json.Unmarshal(wrap.Data, &innerStr) == nil {
+					data = innerStr
+				} else {
+					data = string(wrap.Data)
+				}
+			} else {
+				data = string(trimmed)
+			}
+		}
+		return respond(s.importFavorites(data))
 	case "add":
 		lonStr := q.Get("lon")
 		if lonStr == "" {
@@ -395,7 +424,6 @@ func (s *favoriteStore) importFavorites(data string) map[string]any {
 	}
 	incoming = sanitizeFavorites(incoming)
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	oldItems := append([]favorite(nil), s.items...)
 	oldTime := s.updatedAt
 	haveID := make(map[string]bool, len(s.items))
@@ -425,6 +453,7 @@ func (s *favoriteStore) importFavorites(data string) map[string]any {
 		if err := s.persistLocked(); err != nil {
 			s.items = oldItems
 			s.updatedAt = oldTime
+			s.mu.Unlock()
 			return map[string]any{"success": false, "error": "保存失败: " + err.Error()}
 		}
 		s.logf("[RELOC] 导入收藏：文件内 %d 个，新增 %d 个", len(incoming), added)
@@ -432,10 +461,20 @@ func (s *favoriteStore) importFavorites(data string) map[string]any {
 	cb := s.onChange
 	out := make([]favorite, len(s.items))
 	copy(out, s.items)
+	updatedAt := s.updatedAt
+	s.mu.Unlock()
 	if added > 0 && cb != nil {
-		go cb()
+		cb()
 	}
-	return map[string]any{"success": true, "imported": added, "total": len(out), "items": out, "updatedAt": s.updatedAt}
+	return map[string]any{"success": true, "imported": added, "total": len(out), "items": out, "updatedAt": updatedAt}
+}
+
+func isFavoriteReadAction(r *http.Request) bool {
+	if r.Method == http.MethodPost {
+		return false
+	}
+	action := r.URL.Query().Get("action")
+	return action == "" || action == "list" || action == "export"
 }
 
 func (s *server) favoritesResponse(req *http.Request) *http.Response {
@@ -452,6 +491,14 @@ func (s *server) favoritesResponse(req *http.Request) *http.Response {
 		resp.Status = "204 No Content"
 		resp.StatusCode = http.StatusNoContent
 		resp.Body = http.NoBody
+		return resp
+	}
+	if !isFavoriteReadAction(req) && !s.checkAPIToken(req) {
+		body := []byte(`{"success":false,"error":"unauthorized"}`)
+		resp.Status = "401 Unauthorized"
+		resp.StatusCode = http.StatusUnauthorized
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+		resp.ContentLength = int64(len(body))
 		return resp
 	}
 	var body []byte
@@ -473,9 +520,13 @@ func (s *server) handleFavoritesHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD, OPTIONS")
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodPost {
+		w.Header().Set("Allow", "GET, HEAD, POST, OPTIONS")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !isFavoriteReadAction(r) && !s.checkAPIToken(r) {
+		writeUnauthorizedJSON(w)
 		return
 	}
 	var body []byte

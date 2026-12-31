@@ -22,14 +22,20 @@ func main() {
 	control := flag.Bool("control", false, "调试：使用可解析的自签名叶证书而不是畸形叶证书")
 	lanIP := flag.String("lan-ip", "", "覆盖自动检测并打印的局域网 IP")
 	peer := flag.String("peer", "", "对端服务器地址（主备同步，例如 http://<对端 Tailscale IP>:8464）")
+	apiToken := flag.String("api-token", "", "可选 API 访问令牌（保护写接口及主备同步；空表示不校验）")
+	strictHosts := flag.Bool("strict-hosts", false, "严格模式：代理端口仅允许转发拦截白名单域名")
+	allowPrivate := flag.Bool("allow-private-upstream", false, "允许代理出站访问回环/链路本地/云元数据地址（默认禁止以防 SSRF）")
 	flag.Parse()
 
 	log.SetFlags(log.LstdFlags)
 	store := newStateStore(*statePath, log.Printf)
 	srv, err := newServer(serverConfig{
-		transparent: *transparent,
-		control:     *control,
-		logger:      log.Default(),
+		transparent:       *transparent,
+		control:           *control,
+		apiToken:          *apiToken,
+		strictHosts:       *strictHosts,
+		blockPrivateDial:  !*allowPrivate,
+		logger:            log.Default(),
 	}, store)
 	if err != nil {
 		log.Fatalf("初始化失败: %v", err)
@@ -37,19 +43,29 @@ func main() {
 	if *lanIP != "" {
 		srv.lanIP = *lanIP
 	}
-	srv.peer = *peer
-	if srv.peer != "" {
-		log.Printf("主备同步已启用，对端: %s", srv.peer)
-		go srv.syncLoop(context.Background())
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	srv.setPeer(*peer)
+	if srv.getPeer() != "" {
+		log.Printf("主备同步已启用，对端: %s", srv.getPeer())
+		go srv.syncLoop(ctx)
 	}
 
 	var uiLn net.Listener
+	var uiSrv *http.Server
 	if *uiAddr != "" {
 		uiLn, err = net.Listen("tcp", *uiAddr)
 		if err != nil {
 			log.Fatalf("选点页面监听 %s 失败: %v", *uiAddr, err)
 		}
-		uiSrv := &http.Server{Handler: srv.uiHandler(), ReadHeaderTimeout: 10 * time.Second}
+		uiSrv = &http.Server{
+			Handler:           srv.uiHandler(),
+			ReadHeaderTimeout: 10 * time.Second,
+			ReadTimeout:       15 * time.Second,
+			WriteTimeout:      30 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
 		go func() {
 			if err := uiSrv.Serve(uiLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				log.Printf("选点页面服务退出: %v", err)
@@ -86,12 +102,14 @@ func main() {
 		map[bool]string{true: "透明", false: "HTTP 代理"}[*transparent], proxyPort, uiPort)
 	printInstructions(srv.lanIP, proxyPort, uiPort, *transparent, *control)
 
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-	<-sig
+	<-ctx.Done()
 	log.Printf("收到退出信号，正在关闭...")
 	_ = ln.Close()
-	if uiLn != nil {
+	if uiSrv != nil {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = uiSrv.Shutdown(shutdownCtx)
+	} else if uiLn != nil {
 		_ = uiLn.Close()
 	}
 }

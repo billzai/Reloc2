@@ -85,6 +85,16 @@ func textResponse(req *http.Request, contentType string, data []byte) *http.Resp
 	return resp
 }
 
+type statusCaptureWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusCaptureWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
 func (s *server) uiHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/reloc-settings/save", s.handleSettingsHTTP)
@@ -131,6 +141,7 @@ func (s *server) uiHandler() http.Handler {
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Content-Length", strconv.Itoa(len(pageHTML)))
 		w.WriteHeader(http.StatusOK)
 		if r.Method == http.MethodHead {
@@ -139,7 +150,12 @@ func (s *server) uiHandler() http.Handler {
 		_, _ = w.Write(pageHTML)
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s.log.Printf("UI 请求 %s %s（来自 %s）", r.Method, r.URL.RequestURI(), r.RemoteAddr)
-		mux.ServeHTTP(w, r)
+		sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+		mux.ServeHTTP(sw, r)
+		// Skip noisy 2xx polling logs from watchdog (/healthz) and UI status bar.
+		if sw.status >= 200 && sw.status < 300 && (r.URL.Path == "/healthz" || r.URL.Path == "/reloc-settings/status") {
+			return
+		}
+		s.log.Printf("UI 请求 %s %s -> %d（来自 %s）", r.Method, r.URL.Path, sw.status, r.RemoteAddr)
 	})
 }

@@ -588,7 +588,7 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
     marker = L.marker([c.lat, c.lon], { draggable: true, icon: icon }).addTo(map);
     marker.on('dragend', function () {
       var p = marker.getLatLng();
-      var w = fromMapLatLng(p.lat, p.lon);
+      var w = fromMapLatLng(p.lat, p.lng);
       setInputs(w.lat, w.lon, 6);
     });
     map.on('moveend', function () {
@@ -626,8 +626,29 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
   latInput.addEventListener('input', function () { updateMarker(false); });
   lonInput.addEventListener('input', function () { updateMarker(false); });
 
+  function getApiToken() {
+    try {
+      var params = new URLSearchParams(window.location.search || '');
+      var qt = params.get('token');
+      if (qt) {
+        localStorage.setItem('reloc_api_token', qt);
+        return qt;
+      }
+      return localStorage.getItem('reloc_api_token') || '';
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function authHeaders(extra) {
+    var h = extra ? Object.assign({}, extra) : {};
+    var tok = getApiToken();
+    if (tok) h['X-Reloc-Token'] = tok;
+    return h;
+  }
+
   function apiRequest(query) {
-    return fetch(API + (query ? '?' + query : ''), { method: 'GET', cache: 'no-store' })
+    return fetch(API + (query ? '?' + query : ''), { method: 'GET', cache: 'no-store', headers: authHeaders() })
       .then(function (r) { return r.json(); });
   }
 
@@ -660,8 +681,10 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
 
   var FAV_API = '/reloc-settings/favorites';
 
-  function apiFav(query) {
-    return fetch(FAV_API + (query ? '?' + query : ''), { method: 'GET', cache: 'no-store' })
+  function apiFav(query, opts) {
+    var init = Object.assign({ method: 'GET', cache: 'no-store' }, opts || {});
+    init.headers = authHeaders(init.headers);
+    return fetch(FAV_API + (query ? '?' + query : ''), init)
       .then(function (r) { return r.json(); });
   }
 
@@ -1134,7 +1157,11 @@ main { max-width: 640px; margin: 0 auto; padding: 14px 16px 28px; }
       var reader = new FileReader();
       reader.onload = function () {
         var text = String(reader.result || '');
-        apiFav('action=import&data=' + encodeURIComponent(text)).then(function (d) {
+        apiFav('action=import', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ data: text })
+        }).then(function (d) {
           if (d && d.success) {
             renderFavorites(d.items || []);
             toast('导入完成：新增 ' + (d.imported || 0) + ' 个，共 ' + (d.total || 0) + ' 个', 3200);
