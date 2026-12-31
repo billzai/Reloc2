@@ -55,6 +55,7 @@ type server struct {
 	favs        *favoriteStore
 	search      *searchProxy
 	history     *historyStore
+	geocoder    *placeResolver
 	notifier    *notifier
 	peerMu      sync.RWMutex
 	peer        string
@@ -168,6 +169,7 @@ func newServer(cfg serverConfig, store *stateStore) (*server, error) {
 	s.favs = newFavoriteStore(favPath, func(format string, args ...any) { s.log.Printf(format, args...) })
 	s.search = newSearchProxy()
 	s.history = newHistoryStore(histPath)
+	s.geocoder = newPlaceResolver()
 	s.notifier = newNotifier(cfg.notify, func(format string, args ...any) { s.log.Printf(format, args...) })
 	if store != nil {
 		store.onSave = func(lon, lat float64, acc int, radius float64) {

@@ -76,6 +76,9 @@ func TestFeishuDriftAlertAndRecoveryViaOwnTracks(t *testing.T) {
 	if err := st.Save(-0.1278, 51.5074, 25, nil); err != nil {
 		t.Fatal(err)
 	}
+	// Avoid hitting public geocoding APIs inside unit tests.
+	srv.geocoder.bdcBaseURL = ""
+	srv.geocoder.photonURL = ""
 
 	ui := httptest.NewServer(srv.uiHandler())
 	defer ui.Close()
@@ -211,6 +214,8 @@ func TestFeishuSilentTimeoutAndRecovery(t *testing.T) {
 	if err := st.Save(113.94, 22.54, 25, nil); err != nil {
 		t.Fatal(err)
 	}
+	srv.geocoder.bdcBaseURL = ""
+	srv.geocoder.photonURL = ""
 	time.Sleep(25 * time.Millisecond)
 	srv.notifier.checkSilentTimeout(srv)
 	cap.waitFor(t, 1)

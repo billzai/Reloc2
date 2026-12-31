@@ -31,6 +31,7 @@ func main() {
 	notifyCooldown := flag.Duration("notify-cooldown", defaultNotifyCooldown, "同类告警通知冷却时间")
 	driftThreshold := flag.Float64("drift-threshold", defaultDriftThreshold, "手机上报实际坐标与目标点的回弹告警阈值（米）")
 	nodeName := flag.String("node-name", "", "本节点标识（用于告警卡片区分主备，默认取主机名）")
+	uiURL := flag.String("ui-url", "", "可选选点页完整 URL（用于在告警卡片里生成一键重定位链接）")
 	flag.Parse()
 
 	hostLabel := *nodeName
@@ -52,6 +53,7 @@ func main() {
 			feishuWebhook:  *feishuWebhook,
 			feishuSecret:   *feishuSecret,
 			nodeName:       hostLabel,
+			uiURL:          *uiURL,
 			silentAfter:    *notifySilent,
 			cooldown:       *notifyCooldown,
 			driftThreshold: *driftThreshold,

@@ -29,6 +29,7 @@ type notifyConfig struct {
 	feishuWebhook  string
 	feishuSecret   string
 	nodeName       string
+	uiURL          string
 	silentAfter    time.Duration
 	cooldown       time.Duration
 	driftThreshold float64
@@ -40,6 +41,7 @@ type clientReport struct {
 	Longitude   float64 `json:"longitude"`
 	Accuracy    float64 `json:"accuracy,omitempty"`
 	Source      string  `json:"source,omitempty"`
+	Place       string  `json:"place,omitempty"`
 	DriftMeters float64 `json:"driftMeters"`
 	Drifted     bool    `json:"drifted"`
 	ReportedAt  int64   `json:"reportedAt"` // UnixNano
@@ -54,6 +56,7 @@ type notifier struct {
 	inDriftAlert   bool
 	targetSetAt    time.Time
 	lastReport     *clientReport
+	srv            *server
 	sendCh         chan feishuCardMsg
 	logf           func(format string, args ...any)
 }
@@ -100,10 +103,32 @@ func (n *notifier) enabled() bool {
 	return n != nil && strings.TrimSpace(n.cfg.feishuWebhook) != ""
 }
 
+func (n *notifier) formatCoordLine(ctx context.Context, lat, lon float64) string {
+	place := ""
+	if n != nil && n.srv != nil {
+		place = n.srv.describeCoord(ctx, lat, lon)
+	}
+	if place != "" {
+		return fmt.Sprintf("%s（`%.6f, %.6f`）", place, lat, lon)
+	}
+	return fmt.Sprintf("`%.6f, %.6f`", lat, lon)
+}
+
+func (n *notifier) quickLinksLine(lat, lon float64) string {
+	links := []string{fmt.Sprintf("[在苹果地图查看](https://maps.apple.com/?ll=%.6f,%.6f)", lat, lon)}
+	if u := strings.TrimSpace(n.cfg.uiURL); u != "" {
+		links = append(links, fmt.Sprintf("[打开选点页重定位](%s)", u))
+	}
+	return strings.Join(links, " · ")
+}
+
 func (n *notifier) start(ctx context.Context, s *server) {
 	if n == nil {
 		return
 	}
+	n.mu.Lock()
+	n.srv = s
+	n.mu.Unlock()
 	// Async sender goroutine (never blocks proxy hot path).
 	go func() {
 		for {
@@ -187,13 +212,14 @@ func (n *notifier) onRewriteSuccess(host string, t target) {
 	n.mu.Unlock()
 
 	if wasSilent && n.enabled() {
+		ctx := context.Background()
 		n.enqueue(feishuCardMsg{
 			title:    fmt.Sprintf("[Reloc2 恢复] 定位改写已恢复（%s）", n.cfg.nodeName),
 			template: "green",
 			lines: []string{
 				fmt.Sprintf("**节点**：%s", n.cfg.nodeName),
 				fmt.Sprintf("**命中域名**：%s", host),
-				fmt.Sprintf("**目标坐标**：`%.6f, %.6f`（精度 %dm）", t.Latitude, t.Longitude, t.Accuracy),
+				fmt.Sprintf("**目标地点**：%s（精度 %dm）", n.formatCoordLine(ctx, t.Latitude, t.Longitude), t.Accuracy),
 				fmt.Sprintf("**时间**：%s", nowISO()),
 			},
 		})
@@ -288,16 +314,21 @@ func (n *notifier) checkSilentTimeout(s *server) {
 	if !shouldSend {
 		return
 	}
+	tgtPlace := n.formatCoordLine(context.Background(), t.Latitude, t.Longitude)
+	lines := []string{
+		fmt.Sprintf("**节点**：%s", n.cfg.nodeName),
+		fmt.Sprintf("**空闲时长**：约 %d 分钟（阈值 %d 分钟）", int(idle.Minutes()), int(n.cfg.silentAfter.Minutes())),
+		fmt.Sprintf("**当前目标**：%s", tgtPlace),
+		"**可能原因**：Shadowrocket/Tailscale 休眠断开，或手机在室外已切回 GPS 定位。",
+		fmt.Sprintf("**时间**：%s", nowISO()),
+	}
+	if u := strings.TrimSpace(n.cfg.uiURL); u != "" {
+		lines = append(lines, fmt.Sprintf("[打开选点页检查](%s)", u))
+	}
 	n.enqueue(feishuCardMsg{
 		title:    fmt.Sprintf("[Reloc2 告警] 已 %d 分钟未收到定位改写（%s）", int(idle.Minutes()), n.cfg.nodeName),
 		template: "orange",
-		lines: []string{
-			fmt.Sprintf("**节点**：%s", n.cfg.nodeName),
-			fmt.Sprintf("**空闲时长**：约 %d 分钟（阈值 %d 分钟）", int(idle.Minutes()), int(n.cfg.silentAfter.Minutes())),
-			fmt.Sprintf("**当前目标**：`%.6f, %.6f`", t.Latitude, t.Longitude),
-			"**可能原因**：Shadowrocket/Tailscale 休眠断开，或手机在室外已切回 GPS 定位。",
-			fmt.Sprintf("**时间**：%s", nowISO()),
-		},
+		lines:    lines,
 	})
 }
 
@@ -321,7 +352,7 @@ func (n *notifier) recordClientReport(lat, lon, acc float64, source string, s *s
 		rep.Drifted = dist > n.cfg.driftThreshold
 	}
 
-	var toSend *feishuCardMsg
+	var sendKind string
 	if n != nil {
 		n.mu.Lock()
 		cp := rep
@@ -331,43 +362,85 @@ func (n *notifier) recordClientReport(lat, lon, acc float64, source string, s *s
 				if !n.inDriftAlert || n.allowCooldownLocked("drift", now) {
 					n.inDriftAlert = true
 					n.lastSent["drift"] = now
-					msg := feishuCardMsg{
-						title:    fmt.Sprintf("[Reloc2 严重告警] 定位已回弹！偏离 %s（%s）", formatMeters(rep.DriftMeters), n.cfg.nodeName),
-						template: "red",
-						lines: []string{
-							fmt.Sprintf("**节点**：%s", n.cfg.nodeName),
-							fmt.Sprintf("**偏离距离**：%s（告警阈值 %s）", formatMeters(rep.DriftMeters), formatMeters(n.cfg.driftThreshold)),
-							fmt.Sprintf("**目标坐标**：`%.6f, %.6f`", tgt.Latitude, tgt.Longitude),
-							fmt.Sprintf("**手机当前坐标**：`%.6f, %.6f`（来源：%s）", lat, lon, sourceLabel(source)),
-							"**建议操作**：检查 Shadowrocket/Tailscale 连接并执行飞行模式刷新定位。",
-							fmt.Sprintf("**时间**：%s", nowISO()),
-						},
-					}
-					toSend = &msg
+					sendKind = "drift"
 				}
 			} else if n.inDriftAlert {
 				n.inDriftAlert = false
-				msg := feishuCardMsg{
-					title:    fmt.Sprintf("[Reloc2 恢复] 手机定位已回到目标区域（%s）", n.cfg.nodeName),
-					template: "green",
-					lines: []string{
-						fmt.Sprintf("**节点**：%s", n.cfg.nodeName),
-						fmt.Sprintf("**当前偏离**：%s", formatMeters(rep.DriftMeters)),
-						fmt.Sprintf("**目标坐标**：`%.6f, %.6f`", tgt.Latitude, tgt.Longitude),
-						fmt.Sprintf("**手机当前坐标**：`%.6f, %.6f`", lat, lon),
-						fmt.Sprintf("**时间**：%s", nowISO()),
-					},
-				}
-				toSend = &msg
+				sendKind = "recover"
 			}
 		}
 		n.mu.Unlock()
 	}
 
-	if toSend != nil {
-		n.enqueue(*toSend)
+	if sendKind != "" && n.enabled() {
+		// Reverse-geocode asynchronously so OwnTracks / Shortcuts HTTP request returns immediately.
+		go n.sendDriftCard(s, sendKind, tgt, rep)
 	}
 	return rep
+}
+
+func (n *notifier) sendDriftCard(s *server, kind string, tgt target, rep clientReport) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+
+	var curGeo, tgtGeo string
+	if s != nil {
+		curGeo = s.describeCoord(ctx, rep.Latitude, rep.Longitude)
+		tgtGeo = s.describeCoord(ctx, tgt.Latitude, tgt.Longitude)
+	}
+	if curGeo != "" {
+		n.mu.Lock()
+		if n.lastReport != nil && n.lastReport.ReportedAt == rep.ReportedAt {
+			n.lastReport.Place = curGeo
+		}
+		n.mu.Unlock()
+	}
+
+	fmtLine := func(geo string, lat, lon float64) string {
+		if geo != "" {
+			return fmt.Sprintf("%s（`%.6f, %.6f`）", geo, lat, lon)
+		}
+		return fmt.Sprintf("`%.6f, %.6f`", lat, lon)
+	}
+
+	if kind == "drift" {
+		title := fmt.Sprintf("[Reloc2 严重告警] 定位已回弹！偏离 %s（%s）", formatMeters(rep.DriftMeters), n.cfg.nodeName)
+		if curGeo != "" && tgtGeo != "" {
+			title = fmt.Sprintf("[Reloc2 回弹] %s → %s（偏离 %s）", shortPlace(tgtGeo), shortPlace(curGeo), formatMeters(rep.DriftMeters))
+		} else if curGeo != "" {
+			title = fmt.Sprintf("[Reloc2 回弹] 已跳回 %s（偏离 %s）", shortPlace(curGeo), formatMeters(rep.DriftMeters))
+		}
+		n.enqueue(feishuCardMsg{
+			title:    title,
+			template: "red",
+			lines: []string{
+				fmt.Sprintf("**节点**：%s", n.cfg.nodeName),
+				fmt.Sprintf("**偏离距离**：%s（告警阈值 %s）", formatMeters(rep.DriftMeters), formatMeters(n.cfg.driftThreshold)),
+				fmt.Sprintf("**目标地点**：%s", fmtLine(tgtGeo, tgt.Latitude, tgt.Longitude)),
+				fmt.Sprintf("**手机当前**：%s（来源：%s）", fmtLine(curGeo, rep.Latitude, rep.Longitude), sourceLabel(rep.Source)),
+				"**建议操作**：检查 Shadowrocket/Tailscale 连接并执行飞行模式刷新定位。",
+				"**快捷操作**：" + n.quickLinksLine(rep.Latitude, rep.Longitude),
+				fmt.Sprintf("**时间**：%s", nowISO()),
+			},
+		})
+		return
+	}
+
+	title := fmt.Sprintf("[Reloc2 恢复] 手机定位已回到目标区域（%s）", n.cfg.nodeName)
+	if curGeo != "" {
+		title = fmt.Sprintf("[Reloc2 恢复] 已回到 %s（偏离 %s）", shortPlace(curGeo), formatMeters(rep.DriftMeters))
+	}
+	n.enqueue(feishuCardMsg{
+		title:    title,
+		template: "green",
+		lines: []string{
+			fmt.Sprintf("**节点**：%s", n.cfg.nodeName),
+			fmt.Sprintf("**当前偏离**：%s", formatMeters(rep.DriftMeters)),
+			fmt.Sprintf("**目标地点**：%s", fmtLine(tgtGeo, tgt.Latitude, tgt.Longitude)),
+			fmt.Sprintf("**手机当前**：%s", fmtLine(curGeo, rep.Latitude, rep.Longitude)),
+			fmt.Sprintf("**时间**：%s", nowISO()),
+		},
+	})
 }
 
 func (n *notifier) latestReport() *clientReport {
