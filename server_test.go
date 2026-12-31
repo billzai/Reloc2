@@ -543,8 +543,11 @@ func TestUIHandlerAndStatePersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET save: %v", err)
 	}
-	if resp.Header.Get("Access-Control-Allow-Origin") != "*" {
-		t.Fatalf("missing CORS header")
+	if resp.Header.Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("expected no wildcard CORS header, got %q", resp.Header.Get("Access-Control-Allow-Origin"))
+	}
+	if resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing X-Content-Type-Options: nosniff")
 	}
 	d := decodeJSONBody(t, resp)
 	if d["success"] != true || d["accuracy"] != float64(20) {

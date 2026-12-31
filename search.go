@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -36,10 +37,24 @@ type searchProxy struct {
 	cache  map[string]searchCacheEntry
 }
 
+const (
+	searchCacheTTL = 5 * time.Minute
+	searchCacheMax = 500
+	searchTotalTO  = 12 * time.Second
+)
+
 func newSearchProxy() *searchProxy {
 	return &searchProxy{
-		client: &http.Client{Timeout: 8 * time.Second},
-		cache:  make(map[string]searchCacheEntry),
+		client: &http.Client{
+			Timeout: 6 * time.Second,
+			Transport: &http.Transport{
+				Proxy:               nil,
+				MaxIdleConns:        8,
+				MaxIdleConnsPerHost: 4,
+				IdleConnTimeout:     60 * time.Second,
+			},
+		},
+		cache: make(map[string]searchCacheEntry),
 	}
 }
 
@@ -97,20 +112,37 @@ func searchVariants(q string) []string {
 }
 
 func (sp *searchProxy) query(q string) ([]searchResult, error) {
+	return sp.queryCtx(context.Background(), q)
+}
+
+func (sp *searchProxy) queryCtx(ctx context.Context, q string) ([]searchResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	q = strings.TrimSpace(q)
 	key := strings.ToLower(q)
+	now := time.Now()
 	sp.mu.Lock()
-	if e, ok := sp.cache[key]; ok && time.Since(e.at) < 5*time.Minute {
+	if e, ok := sp.cache[key]; ok && now.Sub(e.at) < searchCacheTTL {
 		sp.mu.Unlock()
 		return e.results, nil
 	}
 	sp.mu.Unlock()
 
+	qCtx, cancel := context.WithTimeout(ctx, searchTotalTO)
+	defer cancel()
+
 	var out []searchResult
 	var lastErr error
 	anyOK := false
 	for _, variant := range searchVariants(q) {
-		res, err := sp.photonQuery(variant)
+		if qCtx.Err() != nil {
+			if lastErr == nil {
+				lastErr = qCtx.Err()
+			}
+			break
+		}
+		res, err := sp.photonQuery(qCtx, variant)
 		if err != nil {
 			lastErr = err
 			continue
@@ -125,14 +157,38 @@ func (sp *searchProxy) query(q string) ([]searchResult, error) {
 		return nil, lastErr
 	}
 	sp.mu.Lock()
-	sp.cache[key] = searchCacheEntry{at: time.Now(), results: out}
+	sp.putCacheLocked(key, searchCacheEntry{at: time.Now(), results: out})
 	sp.mu.Unlock()
 	return out, nil
 }
 
-func (sp *searchProxy) photonQuery(q string) ([]searchResult, error) {
+func (sp *searchProxy) putCacheLocked(key string, ent searchCacheEntry) {
+	now := time.Now()
+	if _, exists := sp.cache[key]; !exists && len(sp.cache) >= searchCacheMax {
+		for k, e := range sp.cache {
+			if now.Sub(e.at) >= searchCacheTTL {
+				delete(sp.cache, k)
+			}
+		}
+		if len(sp.cache) >= searchCacheMax {
+			var oldestKey string
+			var oldest time.Time
+			for k, e := range sp.cache {
+				if oldestKey == "" || e.at.Before(oldest) {
+					oldestKey, oldest = k, e.at
+				}
+			}
+			if oldestKey != "" {
+				delete(sp.cache, oldestKey)
+			}
+		}
+	}
+	sp.cache[key] = ent
+}
+
+func (sp *searchProxy) photonQuery(ctx context.Context, q string) ([]searchResult, error) {
 	u := "https://photon.komoot.io/api/?limit=6&q=" + url.QueryEscape(q)
-	req, err := http.NewRequest(http.MethodGet, u, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -234,7 +290,7 @@ func (s *server) searchJSON(r *http.Request) []byte {
 	if s.search == nil {
 		return respond(map[string]any{"success": false, "error": "搜索未初始化"})
 	}
-	results, err := s.search.query(q)
+	results, err := s.search.queryCtx(r.Context(), q)
 	if err != nil {
 		s.log.Printf("[RELOC] 搜索失败 %q: %v", q, err)
 		return respond(map[string]any{"success": false, "error": "搜索服务暂不可用"})

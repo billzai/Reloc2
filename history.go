@@ -170,6 +170,15 @@ func (s *server) historyResponse(req *http.Request) *http.Response {
 		resp.Body = http.NoBody
 		return resp
 	}
+	action := req.URL.Query().Get("action")
+	if action == "clear" && !s.checkAPIToken(req) {
+		body := []byte(`{"success":false,"error":"unauthorized"}`)
+		resp.Status = "401 Unauthorized"
+		resp.StatusCode = http.StatusUnauthorized
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+		resp.ContentLength = int64(len(body))
+		return resp
+	}
 	var body []byte
 	if s.history != nil {
 		body = s.history.historyJSON(req)
@@ -189,9 +198,14 @@ func (s *server) handleHistoryHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD, OPTIONS")
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodPost {
+		w.Header().Set("Allow", "GET, HEAD, POST, OPTIONS")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	action := r.URL.Query().Get("action")
+	if action == "clear" && !s.checkAPIToken(r) {
+		writeUnauthorizedJSON(w)
 		return
 	}
 	var body []byte
